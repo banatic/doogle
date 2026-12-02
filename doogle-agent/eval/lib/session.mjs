@@ -53,6 +53,12 @@ function httpOk(url, timeoutMs = 1500) {
  * @returns {Promise<{url: string, stop: () => Promise<void>}>}
  */
 export async function ensureStudioServer({ port = 7700, log = () => {} } = {}) {
+  // 이미 떠 있는 서버를 쓰라고 하면(예: E2E 의 감시 꺼진 서버) 띄우지 않고 그것을 쓴다
+  const given = process.env.DOOGLE_EVAL_STUDIO_URL;
+  if (given) {
+    if (await httpOk(`${given}/doogle.html`)) return { url: given.replace(/\/$/, ''), stop: async () => {} };
+    throw new Error(`DOOGLE_EVAL_STUDIO_URL(${given}) 에 서버가 없습니다`);
+  }
   const url = `http://127.0.0.1:${port}`;
   if (await httpOk(`${url}/doogle.html`)) return { url, stop: async () => {} };
   const viteBin = path.join(STUDIO_DIR, 'node_modules', 'vite', 'bin', 'vite.js');

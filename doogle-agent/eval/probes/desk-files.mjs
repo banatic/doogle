@@ -161,6 +161,16 @@ const clickModal = async (label) => {
   assert.ok(ok, `대화상자에 "${label}" 단추가 없습니다: ${JSON.stringify(await modalButtons())}`);
   await sleep(300);
 };
+/** 문서 탭 줄에서 이름이 같은 탭을 마우스로 누른다 */
+const clickTabNamed = async (name) => {
+  const box = await page.evaluate((n) => {
+    const t = [...document.querySelectorAll('.dg-doctab')].find((x) => x.querySelector('.dg-doctab-label')?.textContent === n);
+    const r = t?.getBoundingClientRect();
+    return r ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null;
+  }, name);
+  assert.ok(box, `탭 ${name} 이 없습니다`);
+  await page.mouse.click(box.x, box.y);
+};
 const sidebar = () => page.evaluate(() => {
   const b = document.querySelector('.dg-send');
   return { send: b.getAttribute('aria-label'), sendDisabled: b.disabled, title: document.querySelector('.dg-title')?.textContent?.trim() };
@@ -196,8 +206,14 @@ try {
   assert.deepEqual(facts.saveInPlace.writes, ['a.hwp']);
   assert.ok(facts.saveInPlace.changed, '파일이 바뀌지 않았습니다');
   assert.deepEqual(alerts, []);
-  // 디스크에 쓴 것이 진짜 문서인가 — 다시 열어 친 글자가 있는지 본다 (깨끗한 문서라 묻지 않는다)
+  // 디스크에 쓴 것이 진짜 문서인가 — 탭을 닫고 다시 열어 친 글자가 있는지 본다
+  // (문서 탭: 열린 파일을 또 열면 그 탭으로 갈 뿐 디스크를 다시 읽지 않는다)
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyW');
+  await page.keyboard.up('Control');
+  await waitFor(() => page.evaluate(() => window.__docHub.sessions.length === 0), 10_000, '깨끗한 탭이 닫히지 않았습니다');
   await openNative(A);
+  await waitDoc('a.hwp');
   await sleep(1500);
   assert.equal((await session.tool('find_text', { query: 'DGSAVE1' })).result?.matches?.length ?? (await session.tool('find_text', { query: 'DGSAVE1' })).result?.count, 1, '저장한 파일에 친 글자가 없습니다');
   facts.reopenedHasEdit = true;
@@ -215,49 +231,52 @@ try {
   desk.locked.clear();
 
   // ── 3. 저장 안 한 문서에서 다른 문서 열기 ───────────────
-  const readsOfB = () => desk.count('open_file', (c) => c.path === B);
+  // 문서 탭: 지금 문서를 닫지 않고 새 탭에 연다 — 묻지 않고, 저장 안 한 a.hwp 는 제 탭에 그대로 남는다.
   await openNative(B);
-  await waitModal();
-  facts.leaveDialog = await modalButtons();
-  await shot('50-open-while-dirty');
-  await clickModal('취소');
-  await sleep(500);
-  assert.equal((await docInfo()).name, 'a.hwp', '취소했는데 문서가 바뀌었습니다');
-  assert.equal((await ctx()).dirty, true);
-  assert.equal(readsOfB(), 0, '취소했는데 다른 문서를 읽었습니다');
-  // 다시 열고 이번에는 버린다
-  await openNative(B);
-  await waitModal();
-  const discard = (await modalButtons()).find((t) => /저장 안 함|저장하지 않음/.test(t));
-  assert.ok(discard, `"저장 안 함" 단추가 없습니다: ${JSON.stringify(await modalButtons())}`);
-  await clickModal(discard);
   await waitDoc('b.hwpx');
   await sleep(1200);
-  assert.ok((await fs.readFile(A)).equals(saved1), '버린다고 했는데 a.hwp 에 썼습니다');
+  facts.openWhileDirty = {
+    modal: (await modalButtons()).length > 0,
+    tabs: await page.evaluate(() => window.__docHub.sessions.map((s) => ({ name: s.wasm.fileName, dirty: s.documentState.isDirty() }))),
+  };
+  await shot('50-open-while-dirty');
+  assert.equal(facts.openWhileDirty.modal, false, '새 탭에 여는데 저장 확인을 물었습니다');
+  assert.deepEqual(facts.openWhileDirty.tabs, [{ name: 'a.hwp', dirty: true }, { name: 'b.hwpx', dirty: false }], '저장 안 한 a.hwp 탭이 그대로 남아야 합니다');
+  assert.ok((await fs.readFile(A)).equals(saved1), '다른 문서를 열었는데 a.hwp 에 썼습니다');
 
-  // ── 4. 검토 대기 변경이 있는 채로 문서 바꾸기 ────────────
+  // ── 4. 에이전트 편집은 그 문서에만 — 다른 탭으로 가면 그 문서는 그대로, 돌아오면 편집이 남아 있다 ──
+  // (검토 단계는 없어졌다: 편집은 곧바로 문서에 들어가고 되돌리기는 문서 갈래가 맡는다 — doogle/index.ts)
+  const count = async (query) => {
+    const r = (await session.tool('find_text', { query })).result;
+    return r?.matches?.length ?? r?.count ?? 0;
+  };
   const rev = (await docInfo()).revision;
-  const staged = await session.tool('replace_all', { expectedRevision: rev, query: '복학', replacement: '재입학' });
-  assert.ok(staged.ok, JSON.stringify(staged.error));
-  await waitFor(async () => ((await docInfo()).pendingReview ?? 0) > 0, 10_000, '검토 대기 변경이 생기지 않았습니다');
-  facts.pendingBeforeSwap = (await docInfo()).pendingReview;
+  const edited = await session.tool('replace_all', { expectedRevision: rev, query: '복학', replacement: '재입학' });
+  assert.ok(edited.ok, JSON.stringify(edited.error));
+  await waitFor(async () => (await count('재입학')) > 0, 10_000, '에이전트 편집이 b.hwpx 에 들어가지 않았습니다');
+  facts.agentEditInB = await count('재입학');
   const bBefore = await fs.readFile(B);
-  await openNative(A);
-  await waitModal();
-  facts.reviewLeaveDialog = await modalButtons();
-  await clickModal('저장 안 함');
+  await openNative(A); // 이미 열린 파일 — 그 탭으로 간다
   await waitDoc('a.hwp');
   await sleep(1500);
   facts.afterSwap = {
-    pendingReview: (await docInfo()).pendingReview ?? 0,
-    pill: await page.evaluate(() => { const p = document.querySelector('.dg-review-pill'); return !!p && !p.hidden && p.getBoundingClientRect().height > 0; }),
-    statusPending: await page.evaluate(() => [...document.querySelectorAll('#status-bar *')].map((n) => n.textContent ?? '').some((t) => /검토 대기 \d+건|검토 \d+건/.test(t))),
-    hasEdit: ((await session.tool('find_text', { query: 'DGSAVE1' })).result?.matches?.length ?? 0) === 1,
+    modal: (await modalButtons()).length > 0,
+    agentEditInA: await count('재입학'),
+    hasEdit: (await count('DGSAVE1')) === 1,
+    tabs: await page.evaluate(() => window.__docHub.sessions.length),
   };
-  assert.equal(facts.afterSwap.pendingReview, 0, '문서를 바꿨는데 검토 대기 변경이 남았습니다');
-  assert.equal(facts.afterSwap.pill, false, '문서를 바꿨는데 검토 막대가 남았습니다');
-  assert.ok(facts.afterSwap.hasEdit, '새로 연 문서가 저장해 둔 내용이 아닙니다');
-  assert.ok((await fs.readFile(B)).equals(bBefore), '검토하지 않은 변경을 b.hwpx 에 썼습니다');
+  assert.equal(facts.afterSwap.modal, false, '열린 탭으로 가는데 확인을 물었습니다');
+  assert.equal(facts.afterSwap.tabs, 2, '이미 열린 파일인데 탭이 늘었습니다');
+  assert.equal(facts.afterSwap.agentEditInA, 0, 'b.hwpx 의 에이전트 편집이 a.hwp 에 샜습니다');
+  assert.ok(facts.afterSwap.hasEdit, 'a.hwp 탭의 내용이 저장해 둔 것이 아닙니다');
+  assert.ok((await fs.readFile(B)).equals(bBefore), '저장하지 않은 편집을 b.hwpx 에 썼습니다');
+  // b.hwpx 탭으로 돌아가면 그 문서의 편집이 그대로다
+  await clickTabNamed('b.hwpx');
+  await waitDoc('b.hwpx');
+  facts.agentEditAfterReturn = await count('재입학');
+  assert.equal(facts.agentEditAfterReturn, facts.agentEditInB, 'b.hwpx 로 돌아왔는데 에이전트 편집이 사라졌습니다');
+  await clickTabNamed('a.hwp');
+  await waitDoc('a.hwp');
 
   // ── 5. 열 수 없는 파일 ─────────────────────────────────
   await openNative(BROKEN);

@@ -319,6 +319,14 @@ try {
   await page.waitForFunction(() => !!window.rhwpStudio?.plugins?.isLoaded?.('doogle'), { timeout: 120_000 });
   await waitFor(() => hub.studioConnected, 30_000, '새로고침 뒤 다시 붙지 않았습니다');
   await session.openDocument(F('table-001.hwp'));
+  // 문서를 다시 열면 시작 화면의 "이 문서의 최근 대화" 에서 지난 대화를 고른다(답을 만드는 중인 대화만 바로 열린다)
+  // (문서 열기를 기다리는 외부 도구 호출이 사이드바에 알림 줄을 남겨 시작 화면이 가려진다 — 대화 기록 메뉴에서 고른다)
+  await page.evaluate(() => document.querySelector('button[aria-label="대화 기록"]').click());
+  await waitFor(() => page.evaluate(() => document.querySelectorAll('.dg-thread-menu .dg-menu-row').length > 0), 15_000, '새로고침 뒤 대화 기록에 지난 대화가 없습니다');
+  const menu = await page.evaluate(() => [...document.querySelectorAll('.dg-thread-menu .dg-menu-row')].map((r) => r.textContent));
+  await page.evaluate(() => [...document.querySelectorAll('.dg-thread-menu .dg-menu-row [role="menuitemradio"]')]
+    .find((b) => b.getAttribute('aria-checked') !== 'true')?.click());
+  facts.menuAfterReload = menu;
   await waitFor(() => page.evaluate(() => document.querySelectorAll('.dg-user-files').length > 0), 15_000, '새로고침 뒤 대화가 복원되지 않았습니다');
   facts.restored = await page.evaluate(() => [...document.querySelectorAll('.dg-user-files')].map((row) => [...row.querySelectorAll('.dg-file-name')].map((n) => n.textContent)));
   assert.deepEqual(facts.restored.map((r) => r.length), [9, 1]);
