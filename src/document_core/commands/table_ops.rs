@@ -2965,7 +2965,23 @@ impl DocumentCore {
                 ))
             }
         };
+        self.table_properties_json(table)
+    }
 
+    /// [doogle] 셀 경로 표(표 안의 표·머리말/꼬리말 안 표)의 표 속성을 조회한다.
+    /// 경로 규약은 `*_by_cell_path` 와 같다 — 마지막 항목의 controlIndex 가 대상 표.
+    /// 표·셀 속성 창이 안쪽 표를 열 때 바깥 표 값을 보여 주고 덮어쓰지 않게 한다.
+    pub(crate) fn get_table_properties_by_cell_path_native(
+        &self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+    ) -> Result<String, HwpError> {
+        let table = self.resolve_table_by_path(section_idx, parent_para_idx, path)?;
+        self.table_properties_json(table)
+    }
+
+    fn table_properties_json(&self, table: &crate::model::table::Table) -> Result<String, HwpError> {
         let pb = match table.page_break {
             crate::model::table::TablePageBreak::None => 0,
             crate::model::table::TablePageBreak::CellBreak => 1,

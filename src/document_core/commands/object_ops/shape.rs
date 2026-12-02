@@ -1598,8 +1598,11 @@ impl DocumentCore {
         let (new_z, neighbor_change) = match changes {
             Some(c) => c,
             None => {
+                // [doogle] 무변경(이미 맨 앞/뒤)도 빈 moves 를 준다 — 키가 없으면 SetZOrderCommand 가
+                // "빌드 짝 어긋남"으로 던져 편집 오류 경계가 문서 세션을 막았다(맨 앞 도형 테두리를 누르면
+                // 그 뒤 모든 편집이 무반응).
                 return Ok(crate::document_core::helpers::json_ok_with(&format!(
-                    "\"zOrder\":{}",
+                    "\"zOrder\":{},\"moves\":[]",
                     current_z
                 )))
             }

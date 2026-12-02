@@ -528,16 +528,28 @@ impl DocumentCore {
             .ok()
             .map(|pic| picture_band_geometry(&pic.common));
 
+        // [doogle] 글과 얽히지 않는 개체(글 앞으로·글 뒤로, 글자처럼 취급 아님)인지 — 바꾸기 전과 뒤 모두
+        // 그렇다면 본문 줄 배치는 이 개체와 무관하다. 그때는 구역 전체 재조판 대신 앵커 문단만 다시 조합한다.
+        fn text_independent(common: &crate::model::shape::CommonObjAttr) -> bool {
+            !common.treat_as_char
+                && matches!(
+                    common.text_wrap,
+                    crate::model::shape::TextWrap::InFrontOfText
+                        | crate::model::shape::TextWrap::BehindText
+                )
+        }
         let (
             caption_created,
             caption_removed,
             should_migrate_to_inline,
             should_migrate_to_floating,
+            text_independent_both,
         ) = {
             let pic =
                 self.resolve_picture_control_mut(section_idx, parent_para_idx, control_idx)?;
             // [Task #1151 v2] tac false→true migration 검출용 snapshot.
             let was_tac = pic.common.treat_as_char;
+            let was_independent = text_independent(&pic.common);
             let had_caption = pic.caption.is_some();
             let caption_created = Self::apply_picture_props_inner(pic, props_json);
             let now_tac = pic.common.treat_as_char;
@@ -549,6 +561,7 @@ impl DocumentCore {
                 had_caption && pic.caption.is_none(),
                 !was_tac && now_tac,
                 was_tac && !now_tac,
+                was_independent && text_independent(&pic.common),
             )
         };
 
@@ -662,7 +675,22 @@ impl DocumentCore {
         // 리플로우
         let section = &mut self.document.sections[section_idx];
         section.raw_stream = None;
-        self.recompose_section(section_idx);
+        let body_len = section.paragraphs.len();
+        // [doogle] 글 앞으로·글 뒤로 개체의 위치·크기만 바뀐 경우(글자처럼 취급·캡션 변화 없음) 본문 줄
+        // 배치는 그대로다 — 앵커 문단만 다시 조합하고 나머지 문단의 측정값은 재사용한다. 종전처럼 구역 전체를
+        // 재조판하면 97쪽 문서에서 그림 한 번 옮기는 데 2초 넘게 걸렸다. 그 밖의 배치(어울림·자리 차지)는 둘레
+        // 문단의 줄 배치가 바뀌므로 종전대로 구역 전체를 다시 조판한다.
+        if text_independent_both
+            && !caption_created
+            && !caption_removed
+            && !should_migrate_to_inline
+            && !should_migrate_to_floating
+            && parent_para_idx < body_len
+        {
+            self.recompose_paragraph(section_idx, parent_para_idx);
+        } else {
+            self.recompose_section(section_idx);
+        }
         self.paginate_if_needed();
         // [Task #1151 v5] page tree cache invalidate — 다른 picture/shape setter (셀 shape
         // by_path / 셀 picture by_path / header-footer picture / shape 등) 모두 호출하나
@@ -2025,6 +2053,122 @@ impl DocumentCore {
         Ok(crate::document_core::helpers::json_ok_with(&format!(
             "\"paraIdx\":{},\"controlIdx\":{},\"logicalOffset\":{}",
             para_idx, new_ctrl_idx, logical_after
+        )))
+    }
+}
+
+impl DocumentCore {
+    /// [doogle] 머리말/꼬리말 문단에 그림을 넣는다.
+    ///
+    /// 머리말 편집 중에 [그림 넣기]로 누른 자리에 넣으면 종전에는 본문 문단에 들어갔다(본문 전용 API 만
+    /// 있었다). 한컴처럼 그 머리말/꼬리말 문단의 컨트롤로 넣는다. 배치는 본문 떠 있는 그림 분기와 같다
+    /// (종이 기준, 어울림, `paper_offset_*` = 누른 자리의 종이 좌표 HWPUNIT, 없으면 0).
+    /// 반환 JSON: `{"ok":true,"outerParaIdx","outerControlIdx","paraIdx","controlIdx"}` — 속성은
+    /// `setHeaderFooterPictureProperties(sec, outerParaIdx, outerControlIdx, paraIdx, controlIdx, …)` 로 바꾼다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_picture_in_header_footer_native(
+        &mut self,
+        section_idx: usize,
+        is_header: bool,
+        apply_to: u8,
+        hf_para_idx: usize,
+        char_offset: usize,
+        image_data: &[u8],
+        width: u32,
+        height: u32,
+        natural_width_px: u32,
+        natural_height_px: u32,
+        extension: &str,
+        description: &str,
+        paper_offset_x_hu: Option<i32>,
+        paper_offset_y_hu: Option<i32>,
+    ) -> Result<String, HwpError> {
+        use crate::model::image::Picture;
+        use crate::model::shape::{CommonObjAttr, HorzRelTo, VertRelTo};
+        if section_idx >= self.document.sections.len() {
+            return Err(HwpError::RenderError(format!(
+                "구역 인덱스 {} 범위 초과",
+                section_idx
+            )));
+        }
+        if image_data.is_empty() {
+            return Err(HwpError::RenderError(
+                "이미지 데이터가 비어 있습니다".to_string(),
+            ));
+        }
+        let apply = crate::document_core::header_footer_apply_from_u8(apply_to);
+        let (outer_para, outer_ctrl) = self
+            .find_header_footer_control(section_idx, is_header, apply)
+            .ok_or_else(|| {
+                HwpError::RenderError(format!(
+                    "{}이 존재하지 않습니다",
+                    if is_header { "머리말" } else { "꼬리말" }
+                ))
+            })?;
+        // 문단이 있는지 BinData 등록 전에 확인한다 — 실패한 요청이 문서 자원을 남기지 않게.
+        let para_count = match &self.document.sections[section_idx].paragraphs[outer_para].controls
+            [outer_ctrl]
+        {
+            Control::Header(h) => h.paragraphs.len(),
+            Control::Footer(f) => f.paragraphs.len(),
+            _ => 0,
+        };
+        if hf_para_idx >= para_count {
+            return Err(HwpError::RenderError(format!(
+                "머리말/꼬리말 문단 인덱스 {} 범위 초과",
+                hf_para_idx
+            )));
+        }
+
+        let position_id = self.register_embedded_bin_data(image_data, extension);
+        let common_attr: u32 = (4 << 15) | (2 << 18) | (1 << 26);
+        let common = CommonObjAttr {
+            ctrl_id: 0x67736F20,
+            attr: common_attr,
+            numbering_type: crate::model::shape::ObjectNumberingType::Picture,
+            treat_as_char: false,
+            vert_rel_to: VertRelTo::Paper,
+            horz_rel_to: HorzRelTo::Paper,
+            text_wrap: crate::model::shape::TextWrap::Square,
+            horizontal_offset: paper_offset_x_hu.unwrap_or(0).max(0) as u32,
+            vertical_offset: paper_offset_y_hu.unwrap_or(0).max(0) as u32,
+            width,
+            height,
+            z_order: 1,
+            description: description.to_string(),
+            ..Default::default()
+        };
+        let pic =
+            Picture::from_embedded_image(common, position_id, natural_width_px, natural_height_px);
+
+        self.document.sections[section_idx].raw_stream = None;
+        let paragraphs = match &mut self.document.sections[section_idx].paragraphs[outer_para]
+            .controls[outer_ctrl]
+        {
+            Control::Header(h) => &mut h.paragraphs,
+            Control::Footer(f) => &mut f.paragraphs,
+            _ => return Err(HwpError::RenderError("컨트롤 타입 불일치".to_string())),
+        };
+        let parent = &mut paragraphs[hf_para_idx];
+        let new_ctrl_idx = Self::control_insert_index(parent, char_offset);
+        parent.align_ctrl_data_records();
+        parent
+            .controls
+            .insert(new_ctrl_idx, Control::Picture(Box::new(pic)));
+        parent.ctrl_data_records.insert(new_ctrl_idx, None);
+        Self::leave_coordinate_trace(parent, new_ctrl_idx, char_offset);
+
+        self.reflow_hf_paragraph(section_idx, is_header, apply_to, hf_para_idx);
+        self.mark_section_dirty(section_idx);
+        self.paginate_if_needed();
+        self.invalidate_page_tree_cache();
+        self.event_log.push(DocumentEvent::PictureInserted {
+            section: section_idx,
+            para: outer_para,
+        });
+        Ok(crate::document_core::helpers::json_ok_with(&format!(
+            "\"outerParaIdx\":{},\"outerControlIdx\":{},\"paraIdx\":{},\"controlIdx\":{}",
+            outer_para, outer_ctrl, hf_para_idx, new_ctrl_idx
         )))
     }
 }

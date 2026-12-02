@@ -399,10 +399,13 @@ impl DocumentCore {
         let total_match_count = body_hits.len();
 
         if forward {
+            // [doogle] 캐럿 자리에서 시작하는 낱말도 찾는다(>=). 종전 `>` 는 문서 처음(Ctrl+Home)이나
+            // 낱말 바로 앞에 캐럿을 두고 찾으면 그 낱말을 건너뛰었다. 앞 결과를 선택한 뒤에는 캐럿이
+            // 결과 끝에 있으므로(find-dialog navigateToSearchHit) 같은 결과를 다시 고르지 않는다.
             let after = body_hits.iter().find(|h| {
                 h.sec > from_sec
                     || (h.sec == from_sec && h.para > from_para)
-                    || (h.sec == from_sec && h.para == from_para && h.char_offset > from_char)
+                    || (h.sec == from_sec && h.para == from_para && h.char_offset >= from_char)
             });
             match after {
                 Some(h) => Ok(format_search_hit(h, false, total_match_count)),

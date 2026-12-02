@@ -1781,7 +1781,10 @@ impl DocumentCore {
         }
 
         self.document.sections[sec_idx].raw_stream = None;
-        self.rebuild_section(sec_idx);
+        // [doogle] 배치 중이면 조판을 end_batch 한 번으로 미룬다. 스튜디오의 ApplyParaFormatCommand 는
+        // 여러 문단을 runInBatch 로 감싸는데 여기서 매번 rebuild_section 을 해 전체 선택 정렬·번호가
+        // 문단 수 제곱으로 느렸다(300문단 약 10초). 배치 밖에서는 종전과 같은 전체 rebuild.
+        self.rebuild_paragraph_deferred_in_batch(sec_idx, para_idx);
         self.event_log.push(DocumentEvent::ParaFormatChanged {
             section: sec_idx,
             para: para_idx,
@@ -1865,7 +1868,8 @@ impl DocumentCore {
         );
 
         self.document.sections[sec_idx].raw_stream = None;
-        self.rebuild_section(sec_idx);
+        // [doogle] 되돌리기·다시 하기도 배치 중이면 end_batch 한 번으로 조판(apply_para_format_native 와 같은 이유).
+        self.rebuild_paragraph_deferred_in_batch(sec_idx, para_idx);
         self.event_log.push(DocumentEvent::ParaFormatChanged {
             section: sec_idx,
             para: para_idx,
@@ -2371,7 +2375,8 @@ impl DocumentCore {
 
             self.reflow_body_paragraph(sec_idx, para_idx);
             self.document.sections[sec_idx].raw_stream = None;
-            self.rebuild_section(sec_idx);
+            // [doogle] 배치 중이면 조판을 end_batch 한 번으로 미룬다(여러 문단 스타일이 O(문단²)로 멈췄다).
+            self.rebuild_paragraph_deferred_in_batch(sec_idx, para_idx);
             self.event_log.push(DocumentEvent::CharFormatChanged {
                 section: sec_idx,
                 para: para_idx,
@@ -2408,7 +2413,8 @@ impl DocumentCore {
 
         self.reflow_body_paragraph(sec_idx, para_idx);
         self.document.sections[sec_idx].raw_stream = None;
-        self.rebuild_section(sec_idx);
+        // [doogle] 배치 중이면 조판을 end_batch 한 번으로 미룬다. 배치 밖에서는 종전과 같은 전체 rebuild.
+        self.rebuild_paragraph_deferred_in_batch(sec_idx, para_idx);
         self.event_log.push(DocumentEvent::ParaFormatChanged {
             section: sec_idx,
             para: para_idx,

@@ -4268,6 +4268,23 @@ impl HwpDocument {
         .map_err(|e| e.into())
     }
 
+    /// [doogle] 경로 표의 표 속성을 읽는다 (JSON 은 `getTableProperties` 와 같다).
+    #[wasm_bindgen(js_name = getTablePropertiesByPath)]
+    pub fn get_table_properties_by_path(
+        &self,
+        section_idx: u32,
+        parent_para_idx: u32,
+        cell_path_json: &str,
+    ) -> Result<String, JsValue> {
+        let path = parse_cell_path_arg(cell_path_json)?;
+        self.get_table_properties_by_cell_path_native(
+            section_idx as usize,
+            parent_para_idx as usize,
+            &path,
+        )
+        .map_err(|e| e.into())
+    }
+
     /// 경로 표를 지운다. 깊이 1 은 `deleteTableControl`, 깊이 2 이상은 표를 품은 셀(또는 머리말·꼬리말) 문단에서 걷어낸다.
     #[wasm_bindgen(js_name = deleteTableByPath)]
     pub fn delete_table_by_path(
@@ -4616,6 +4633,47 @@ impl HwpDocument {
             para_idx as usize,
             char_offset as usize,
             &cell_path,
+            image_data,
+            width,
+            height,
+            natural_width_px,
+            natural_height_px,
+            extension,
+            description,
+            paper_offset_x_hu,
+            paper_offset_y_hu,
+        )
+        .map_err(|e| e.into())
+    }
+
+    /// [doogle] 머리말/꼬리말 문단에 그림을 넣는다 (머리말 편집 중 그림 넣기).
+    /// 오프셋은 종이 기준 HWPUNIT(`undefined` 면 0). 반환:
+    /// `{"ok":true,"outerParaIdx","outerControlIdx","paraIdx","controlIdx"}`.
+    #[wasm_bindgen(js_name = insertPictureInHeaderFooter)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_picture_in_header_footer(
+        &mut self,
+        section_idx: u32,
+        is_header: bool,
+        apply_to: u8,
+        hf_para_idx: u32,
+        char_offset: u32,
+        image_data: &[u8],
+        width: u32,
+        height: u32,
+        natural_width_px: u32,
+        natural_height_px: u32,
+        extension: &str,
+        description: &str,
+        paper_offset_x_hu: Option<i32>,
+        paper_offset_y_hu: Option<i32>,
+    ) -> Result<String, JsValue> {
+        self.insert_picture_in_header_footer_native(
+            section_idx as usize,
+            is_header,
+            apply_to,
+            hf_para_idx as usize,
+            char_offset as usize,
             image_data,
             width,
             height,

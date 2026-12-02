@@ -659,12 +659,10 @@ impl DocumentCore {
             zones: Vec::new(),
             cells,
             cell_grid: Vec::new(),
-            page_break: if options.repeat_header.is_some() {
-                // HWPX CELL은 저장소 공통 IR의 RowBreak에 대응한다.
-                TablePageBreak::RowBreak
-            } else {
-                TablePageBreak::None
-            },
+            // [doogle] 새 표는 언제나 「셀 단위로 나눔」(HWPX CELL = IR RowBreak) — 한컴 표 만들기 기본값이고,
+            // 아래 raw TABLE 레코드 기본값(0x6, bit 0-1 = 2)과 같은 뜻이다. 예전에는 제목 줄 옵션이 없으면
+            // None(나누지 않음)이라 쪽보다 긴 표가 다음 쪽으로 이어지지 않고 쪽 밖으로 넘쳐 그려졌다.
+            page_break: TablePageBreak::RowBreak,
             repeat_header: options.repeat_header.unwrap_or(false),
             caption: None,
             common: crate::model::shape::CommonObjAttr {
