@@ -2,6 +2,7 @@ import type { CommandRegistry } from '@/command/registry';
 import type { CommandDispatcher } from '@/command/dispatcher';
 import type { CommandDef } from '@/command/types';
 import { formatShortcutLabel } from '@/engine/navigation-keymap';
+import { MODAL_DIALOG_CLOSED_EVENT } from './dialog'; // [doogle] 닫은 뒤 편집기 초점 복원
 
 import { t } from '../i18n/index.ts';
 /**
@@ -26,6 +27,11 @@ export class CommandPalette {
   /** 팔레트를 열고 검색 입력에 포커스 */
   open(): void {
     if (this.overlay) return; // 이미 열림
+
+    // [doogle] 닫을 때 초점을 돌려줄 자리 — 안 돌려주면 입력 칸이 사라지며 초점이 body 로 빠져
+    // 그 뒤 타자·단축키가 어디에도 안 들어갔다(Esc 로 닫거나 명령을 고른 뒤 모두).
+    const prev = document.activeElement;
+    this.returnFocus = prev instanceof HTMLElement && prev !== document.body ? prev : null;
 
     this.items = this.buildItems();
     this.selectedIdx = 0;
@@ -116,11 +122,20 @@ export class CommandPalette {
       document.removeEventListener('keydown', this.captureHandler, true);
       this.captureHandler = null;
     }
+    const wasOpen = this.overlay !== null;
     this.overlay?.remove();
     this.overlay = null;
     this.input = null;
     this.list = null;
+    // [doogle] 초점 복원 — 연 자리(대개 편집 입력)로, 없으면 편집기 초점 복원 이벤트(main.ts)로.
+    const back = this.returnFocus;
+    this.returnFocus = null;
+    if (!wasOpen) return;
+    if (back?.isConnected) back.focus({ preventScroll: true });
+    else document.dispatchEvent(new Event(MODAL_DIALOG_CLOSED_EVENT));
   }
+
+  private returnFocus: HTMLElement | null = null;
 
   isOpen(): boolean {
     return this.overlay !== null;

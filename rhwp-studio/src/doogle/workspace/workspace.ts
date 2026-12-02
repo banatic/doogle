@@ -350,6 +350,10 @@ export function mountWorkspace(hub: DocHub): Workspace | null {
     if (!hub.canSwitch()) return false;
     // 확인 대화상자(저장 안 한 변경·검토 대기 변경)가 이 문서를 가리키게 먼저 초점을 옮긴다
     if (!hub.focus(session)) return false;
+    // 저장하는 중이면(Ctrl+S 직후 닫기) 끝나기를 기다린 뒤 묻는다 — 쓰는 중인 문서를 풀지 않게
+    await hub.whenSaved(session);
+    if (session.disposed) return true;
+    if (hub.focused !== session && !hub.focus(session)) return false;
     const { confirmLeaveDocument } = await import('../shell/close-guard');
     if (!(await confirmLeaveDocument())) return false;
     if (session.disposed) return true;
@@ -430,6 +434,13 @@ export function mountWorkspace(hub: DocHub): Workspace | null {
           if (e.button !== 0 || (e.target as HTMLElement).closest('.dg-doctab-close')) return;
           const t = current();
           if (t) activateTab(t);
+        });
+        // mousedown 의 기본 동작이 끝나면 초점이 탭(tabIndex) 자체로 옮겨 간다 — 그대로 두면 탭을 누른 뒤
+        // 바로 친 글자·Ctrl+S 가 문서에 가지 않는다. 누르기가 끝나면 편집기로 되돌린다(끌기는 click 이 없다).
+        el.addEventListener('click', (e) => {
+          if (e.button !== 0 || (e.target as HTMLElement).closest('.dg-doctab-close')) return;
+          const t = current();
+          if (t?.session && hub.focused === t.session) t.session.engine.inputHandler.focus();
         });
         el.addEventListener('auxclick', (e) => {
           if (e.button !== 1) return;
@@ -644,6 +655,9 @@ export function mountWorkspace(hub: DocHub): Workspace | null {
       // 지금 문서부터, 손댄 문서만 차례로 묻는다
       const order = [...hub.sessions].sort((a, b) => Number(b === before) - Number(a === before));
       for (const session of order) {
+        if (session.disposed) continue;
+        // 저장하는 중인 문서는 끝나기를 기다린 뒤 본다 — 쓰는 도중 창이 사라지지 않게
+        await hub.whenSaved(session);
         if (session.disposed) continue;
         if (!session.documentState.isDirty() && hub.pendingOf(session) <= 0) continue;
         if (!hub.focus(session)) return false;

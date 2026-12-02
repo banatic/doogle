@@ -35,6 +35,9 @@ import { isDoogleMode, dooglePlugin } from '@/doogle/index.ts';
 import { createDocHub, type DocSession, type SessionEngine } from '@/doogle/workspace/doc-hub.ts';
 import { mountWorkspace } from '@/doogle/workspace/workspace.ts';
 import { flashCardDropHint, hideCardDropHint, updateCardDropHint } from '@/doogle/shell/card-drop-hint.ts';
+import { installEditBlockedNotice, type EditBlockedNotice } from '@/doogle/shell/edit-blocked.ts';
+import { commandFailureRecentlyExplained } from '@/ui/command-failure-notice';
+import { imageBytesForDocument } from '@/core/image-for-document';
 import type { StudioPlugin } from '@/plugin/types';
 import { CommandDispatcher } from '@/command/dispatcher';
 import type { EditorContext, CommandServices, EditorEditMode } from '@/command/types';
@@ -247,6 +250,8 @@ let canvasView: CanvasView | null = null;
 // [doogle] 명령 입력(Ctrl+/) — 편집 입력에 초점이 없거나 문서가 없을 때도 셸이 직접 연다.
 let commandPalette: CommandPalette | null = null;
 let inputHandler: InputHandler | null = null;
+// [doogle] 편집 오류 경계 막힘 알림(두글 문서 탭 모드에서만)
+let editBlockedNotice: EditBlockedNotice | null = null;
 let documentAgent: DocumentAgentController | null = null;
 let toolbar: Toolbar | null = null;
 let ruler: Ruler | null = null;
@@ -805,6 +810,10 @@ async function initialize(): Promise<void> {
         window.dispatchEvent(new CustomEvent('rhwp-command-error', { detail: payload }));
         eventBus.emit('command-error', payload);
         if (payload.documentSessionId !== inputHandler?.getCommandErrorState()?.documentSessionId) return;
+        // [doogle] 막힘은 지속형 띠(edit-blocked.ts)가 `rhwp-command-error` 를 받아 알린다 — 토스트를 겹치지 않는다
+        if (editBlockedNotice && payload.recovery !== 'succeeded') return;
+        // [doogle] 부른 쪽이 거절 이유를 방금 알렸으면 일반 복구 알림은 겹치지 않는다(ui/command-failure-notice.ts)
+        if (payload.recovery === 'succeeded' && commandFailureRecentlyExplained()) return;
         showToast({ message: payload.recovery === 'succeeded'
           ? '명령을 완료하지 못했습니다. 편집 상태를 복구했습니다.'
           : '편집 상태를 확인할 수 없습니다. 문서를 다시 열어 주세요.' });
@@ -907,6 +916,14 @@ async function initialize(): Promise<void> {
         if (prev) prev.vars = { totalSections, currentDocumentFonts, lastAppliedLocalFontGeneration, editMode, fontEpoch };
       });
       docHub.onFocus((next) => syncChromeToFocusedDocument(next));
+      // [doogle] 편집 오류 경계로 막힌 문서 알림 — 탭을 옮기면 초점 문서 상태를 따른다
+      editBlockedNotice = installEditBlockedNotice({
+        isFocusedBlocked: () => inputHandler?.getCommandErrorState()?.status === 'blocked',
+        save: () => dispatcher.dispatch('file:save'),
+        saveAs: () => dispatcher.dispatch('file:save-as'),
+        reload: () => reloadBlockedDocumentInPlace(),
+      });
+      docHub.onFocus(() => editBlockedNotice?.refresh());
       mountWorkspace(docHub);
     } else {
       const view = buildEditorView(
@@ -1248,8 +1265,9 @@ function attachDocumentDropHandlers(
       // 명시 동의를 유지한다. 문서 드롭은 열기 동작이라 확인 없이 바로 연다.
       if (!await showDropConfirmDialog(file.name)) return;
       if (!inputHandler || wasm.pageCount === 0) return;
-      const data = new Uint8Array(await file.arrayBuffer());
-      const ext = file.name.split('.').pop()?.toLowerCase() || 'png';
+      // [doogle] WebP 는 PNG 로 바꿔 담는다(core/image-for-document.ts)
+      const { data, ext } = await imageBytesForDocument(file, new Uint8Array(await file.arrayBuffer()),
+        file.name.split('.').pop()?.toLowerCase() || 'png');
       const img = new Image();
       const url = URL.createObjectURL(file);
       try {
@@ -1287,6 +1305,13 @@ function attachDocumentDropHandlers(
     // Finder/Explorer drop에서는 File System Access handle을 capture하지
     // 않는다. macOS Chromium에서 encrypted HWPX drag/drop 시 해당 IPC가 renderer를 종료시키는
     // 사례가 있어, 열기에 충분한 File bytes만 사용한다. 저장은 이후 save-as 경로로 진행한다.
+    // [doogle] 문서 탭: 여러 문서를 함께 놓으면 모두 차례로 연다(첫 파일만 열리고 나머지는 말없이 버려졌다)
+    if (docHub) {
+      const docs = Array.from(e.dataTransfer?.files ?? [])
+        .filter((f) => isSupportedDocumentFileName(f.name.toLowerCase(), wasm.hasPdfImportCapability()));
+      for (const doc of docs) await loadFile(doc);
+      return;
+    }
     await loadFile(file);
   });
 }
@@ -1304,6 +1329,9 @@ function setupZoomControls(): void {
 
   zoomIn.title = zoomPercentShortcutTitle('zoomIn', 'Ctrl++', platform);
   zoomOut.title = zoomPercentShortcutTitle('zoomOut', 'Ctrl+-', platform);
+  // [doogle] 눌러도 편집 입력의 초점을 빼앗지 않는다(리본 단추와 같은 규칙) — 빼앗으면 확대·축소 뒤 친 글자가
+  // 어디에도 안 들어갔다. 키보드(Tab → Enter)로 누르는 길은 그대로다.
+  for (const b of [zoomIn, zoomOut]) b.addEventListener('mousedown', (e) => { if (e.button === 0) e.preventDefault(); });
   zoomIn.addEventListener('click', () => {
     dispatcher.dispatch('view:zoom-in');
   });
@@ -1996,20 +2024,20 @@ async function loadBytes(
   options: LoadBytesOptions = {},
 ): Promise<void> {
   if (!docHub) return loadBytesIntoCurrent(data, fileName, fileHandle, startTime, options);
-  if (fileHandle) {
-    for (const session of docHub.sessions) {
+  const hub = docHub;
+  // 같은 파일인지는 열기 차례가 왔을 때 본다 — 같은 파일 열기가 여는 도중에 두 번 와도 탭은 하나
+  const reuse = fileHandle ? async (): Promise<DocSession | null> => {
+    for (const session of hub.sessions) {
       const open = session.wasm.currentFileHandle as { isSameEntry?: (other: unknown) => Promise<boolean> } | null;
       if (!open) continue;
       const same = open === fileHandle
         || (typeof open.isSameEntry === 'function' && await open.isSameEntry(fileHandle).catch(() => false));
-      if (same) {
-        docHub.focus(session);
-        return;
-      }
+      if (same) return session;
     }
-  }
+    return null;
+  } : undefined;
   try {
-    await docHub.openInNewSession(() => loadBytesIntoCurrent(data, fileName, fileHandle, startTime, options));
+    await hub.openInNewSession(() => loadBytesIntoCurrent(data, fileName, fileHandle, startTime, options), { reuse });
   } finally {
     settleFontsAfterOpen();
   }
@@ -2091,6 +2119,28 @@ async function loadBytesIntoCurrent(
       suppressDialogs: options.suppressDialogs,
     });
   });
+}
+
+/**
+ * [doogle] 편집 오류 경계로 막힌 초점 문서를 **지금 내용 그대로** 같은 탭에 다시 불러온다.
+ *
+ * 막힘은 예외가 엔진 상태를 바꿨는지 알 수 없을 때 걸린다. 지금 IR 을 원래 형식으로 직렬화해 다시 파싱하면
+ * 새 문서 세대가 되어 경계가 풀리고, 파싱을 통과한 문서만 편집이 이어진다(직렬화·파싱이 실패하면 던지고
+ * 문서는 막힌 채 남는다 — 저장·다른 이름으로 저장은 그대로 된다). 되돌리기 기록은 새 세대에 이어지지 않는다.
+ * 저장 위치(파일 손잡이)는 그대로 두고, 저장 안 한 변경이 있었으면 dirty 를 되살린다.
+ */
+async function reloadBlockedDocumentInPlace(): Promise<void> {
+  const format = wasm.getSourceFormat();
+  if (format !== 'hwp' && format !== 'hwpx') throw new Error(`다시 불러올 수 없는 형식입니다: ${format}`);
+  if (wasm.requiresPasswordForSave) throw new Error('암호 문서는 다시 불러오지 않습니다');
+  const bytes = format === 'hwpx' ? wasm.exportHwpx() : wasm.exportHwp();
+  const wasDirty = documentState.isDirty();
+  const handle = wasm.currentFileHandle;
+  await loadBytesIntoCurrent(bytes, wasm.fileName, handle, performance.now(), { skipRecent: true, suppressDialogs: true });
+  if (wasDirty) documentState.markDirty('edit-blocked-reload');
+  docHub?.refreshUi();
+  // 띠의 단추를 눌러 초점이 띠에 있다 — 편집기로 돌려줘야 이어지는 타자·Ctrl+S 가 편집기에 닿는다
+  inputHandler?.focus();
 }
 
 const RECENT_SUBMENU_COLLAPSED_LIMIT = 8;
@@ -2366,6 +2416,11 @@ eventBus.on('equation-edit-request', () => {
 // [#4694] 차트 더블클릭 → 차트 데이터 편집 대화상자
 eventBus.on('chart-data-edit-request', () => {
   dispatcher.dispatch('insert:chart-data-edit');
+});
+
+// [doogle] 그림 두 번 누르기 → 개체 속성 대화상자(한컴)
+eventBus.on('picture-props-request', () => {
+  dispatcher.dispatch('insert:picture-props');
 });
 
 /**

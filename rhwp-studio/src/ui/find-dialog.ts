@@ -130,7 +130,11 @@ export class FindDialog {
     this.historyJumpOff = null;
     this.documentMutationOff?.();
     this.documentMutationOff = null;
+    // [doogle] 초점이 찾기 창 안에 있었으면 본문 편집으로 돌려준다 — 창을 떼어 내면 초점이 body 로
+    // 떨어져, Esc 로 닫은 뒤 친 글자가 어디에도 들어가지 않았다(한컴은 닫으면 본문으로 돌아간다).
+    const hadFocus = !!this.wrap && this.wrap.contains(document.activeElement);
     this.wrap?.remove();
+    if (hadFocus) this.services.getInputHandler()?.focus();
   }
 
   focusInput(): void {

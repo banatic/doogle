@@ -197,6 +197,21 @@ function facade<T extends object>(resolve: () => T): T {
 
 export type FocusListener = (next: DocSession | null, prev: DocSession | null) => void;
 
+export interface OpenOptions {
+  /** 새 문서(빈 문서) — 손대지 않은 채 다른 문서를 열면 이 탭을 대신 쓴다 */
+  blank?: boolean;
+  /** 열기 차례가 왔을 때 이미 열린 같은 문서가 있으면 그 세션 */
+  reuse?: () => DocSession | null | Promise<DocSession | null>;
+}
+
+/** pinServices 가 문서에 묶는 services 의 꼴(command/types.ts 의 CommandServices 일부) */
+export interface PinnableServices {
+  wasm: unknown;
+  documentState: unknown;
+  getInputHandler: () => unknown;
+  refreshDocumentStatus: () => void;
+}
+
 export class DocHub {
   readonly sessions: DocSession[] = [];
   focused: DocSession | null = null;
@@ -208,6 +223,10 @@ export class DocHub {
   pendingOf: (session: DocSession) => number = () => 0;
   /** 문서를 여는 중 — 끝날 때까지 탭을 바꾸지 못한다(열기 코드가 "지금 문서"에 이어서 쓴다) */
   private opening = false;
+  /** 열기 차례 — 앞 열기가 끝나야 다음 열기가 시작한다 */
+  private openQueue: Promise<void> = Promise.resolve();
+  /** 문서마다 진행 중인 저장 수와 그 끝을 기다리는 쪽 */
+  private readonly saves = new Map<DocSession, { count: number; waiters: Array<() => void> }>();
 
   /** 문서가 하나도 없을 때의 빈 대상 */
   readonly baseWasm = new WasmBridge();
@@ -231,6 +250,57 @@ export class DocHub {
   /** 지금 문서 — scoped 중이면 그 세션, 아니면 초점 세션 */
   current(): DocSession | null {
     return this.scopedSession ?? this.focused;
+  }
+
+  /**
+   * 비동기 명령(저장·다른 이름으로 저장)을 시작한 문서에 묶은 services 를 돌려준다.
+   * `services.wasm`·`documentState` 는 부를 때마다 "지금 문서"로 넘기는 대리 객체라, 디스크 쓰기를 기다리는
+   * 사이에 탭을 바꾸면 저장 결과(파일 이름·저장 자리·"저장됨")가 바꾼 탭의 문서에 붙는다 — 그 문서는 저장하지
+   * 않았는데 "저장됨"이 되고, 다음 Ctrl+S 가 앞 문서의 파일을 덮는다. 시작할 때의 문서에 고정한다.
+   */
+  /**
+   * 지금 문서의 저장이 시작됐다 — 끝나면 돌려준 함수를 부른다. 저장하는 동안 그 문서를 닫으면(Ctrl+S 직후 Ctrl+W)
+   * 쓰는 중인 문서가 풀려 저장이 "DOCUMENT_CHANGED_DURING_SAVE" 로 실패를 알리고, 닫기의 "저장" 기다림이 앞 저장의
+   * 끝(깨끗해짐)을 제 저장의 끝으로 오인한다. 닫기·창 닫기는 `whenSaved` 로 진행 중인 저장을 먼저 기다린다.
+   */
+  beginSave(): () => void {
+    const session = this.current();
+    if (!session) return () => {};
+    const entry = this.saves.get(session) ?? { count: 0, waiters: [] };
+    entry.count += 1;
+    this.saves.set(session, entry);
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      entry.count -= 1;
+      if (entry.count > 0) return;
+      this.saves.delete(session);
+      for (const resolve of entry.waiters.splice(0)) resolve();
+    };
+  }
+
+  isSaving(session: DocSession): boolean {
+    return (this.saves.get(session)?.count ?? 0) > 0;
+  }
+
+  /** 그 문서의 진행 중인 저장이 모두 끝날 때까지 */
+  whenSaved(session: DocSession): Promise<void> {
+    const entry = this.saves.get(session);
+    if (!entry || entry.count <= 0) return Promise.resolve();
+    return new Promise((resolve) => { entry.waiters.push(resolve); });
+  }
+
+  pinServices<T extends PinnableServices>(services: T): T {
+    const session = this.current();
+    if (!session) return services;
+    return {
+      ...services,
+      wasm: session.wasm,
+      documentState: session.documentState,
+      getInputHandler: () => (session.disposed ? null : session.engine.inputHandler),
+      refreshDocumentStatus: () => { if (this.focused === session) services.refreshDocumentStatus(); },
+    } as T;
   }
 
   get isOpening(): boolean {
@@ -364,8 +434,21 @@ export class DocHub {
    * 새 탭을 만들어 초점을 옮긴 뒤 run 을 돌린다(run 은 "지금 문서"에 문서를 연다 — main.ts 의 기존 열기 코드).
    * 실패하면 탭을 없애고 이전 문서로 돌아간다. 성공하면, 이전 문서가 손대지 않은 새 문서였을 때 그 탭을 닫는다.
    */
-  async openInNewSession(run: () => Promise<void>, options: { blank?: boolean } = {}): Promise<DocSession> {
-    if (this.opening) throw new Error('다른 문서를 여는 중입니다. 끝난 뒤 다시 시도해 주세요.');
+  async openInNewSession(run: () => Promise<void>, options: OpenOptions = {}): Promise<DocSession> {
+    // 여는 도중에 온 열기(탐색기에서 잇달아 연 파일·열기 연타·끌어 놓기)는 버리지 않고 앞 열기가 끝난 뒤 차례로 연다.
+    // 전에는 "다른 문서를 여는 중입니다" 로 던져 그 파일이 열리지 않았다.
+    const turn = this.openQueue.then(() => this.openNow(run, options));
+    this.openQueue = turn.then(() => undefined, () => undefined);
+    return turn;
+  }
+
+  /** 열기 차례가 왔을 때 — reuse 가 이미 열린 문서를 주면(같은 파일) 새 탭 없이 그리로 간다 */
+  private async openNow(run: () => Promise<void>, options: OpenOptions): Promise<DocSession> {
+    const existing = await options.reuse?.();
+    if (existing && !existing.disposed) {
+      this.focus(existing, true);
+      return existing;
+    }
     this.opening = true;
     const prev = this.focused;
     let session: DocSession | null = null;

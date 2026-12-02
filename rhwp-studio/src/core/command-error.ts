@@ -67,7 +67,15 @@ export class CommandErrorBoundary {
   }
 
   assertReady(): void {
-    if (this.state().status !== 'ready' && this.lastError) throw this.lastError;
+    const state = this.state();
+    if (state.status !== 'ready' && this.lastError) {
+      // [doogle] 막힌 문서에 대한 편집 시도는 전역 라우팅이 조용히 삼킨다 — 화면이 알림을 다시 띄울 수 있게
+      // 시도 사실만 알린다(doogle/shell/edit-blocked.ts).
+      if (state.status === 'blocked' && typeof globalThis.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        try { globalThis.dispatchEvent(new CustomEvent('rhwp-command-blocked-attempt', { detail: { documentSessionId: state.documentSessionId } })); } catch { /* 알림 실패는 거절에 영향 없다 */ }
+      }
+      throw this.lastError;
+    }
   }
 
   fail(operation: string, cause: unknown, rollback: RollbackOutcome,

@@ -41,9 +41,11 @@ export const defaultShortcuts: [ShortcutDef, string][] = [
   [{ key: 'p', ctrl: true }, 'file:print'],
 
   // 서식
-  [{ key: 'b', ctrl: true }, 'format:bold'],
-  [{ key: 'i', ctrl: true }, 'format:italic'],
-  [{ key: 'u', ctrl: true }, 'format:underline'],
+  // [doogle] 한글 조합 중에는 e.key 가 'Process'(두벌식 한글 모드에서는 'ㅠ' 등)라 key 로는
+  // 맞지 않는다 — 조합 중 Ctrl+B/I/U 가 소리 없이 버려졌다. 물리 키로도 받는다.
+  [{ key: 'b', code: 'KeyB', ctrl: true }, 'format:bold'],
+  [{ key: 'i', code: 'KeyI', ctrl: true }, 'format:italic'],
+  [{ key: 'u', code: 'KeyU', ctrl: true }, 'format:underline'],
   [{ key: 'l', alt: true }, 'format:char-shape'],
   [{ key: 'ㄹ', alt: true }, 'format:char-shape'],
   [{ key: 't', alt: true }, 'format:para-shape'],
@@ -155,7 +157,9 @@ export function matchShortcut(
     if ((def.shift ?? false) !== e.shiftKey) continue;
     if ((def.alt ?? false) !== e.altKey) continue;
     if (eventKey === def.key) return cmdId;
-    if (def.code && eventCode === def.code.toLowerCase()) return cmdId;
+    // [doogle] 물리 키 보정은 key 가 라틴 글자가 아닐 때(IME 'Process', 한글 자모, macOS Option 기호)만.
+    // 라틴 글자가 왔으면 그 글자가 사용자의 뜻이다 — Dvorak 의 Ctrl+X(물리 KeyB)가 굵게로 새지 않게.
+    if (def.code && !/^[a-z]$/.test(eventKey) && eventCode === def.code.toLowerCase()) return cmdId;
   }
   return null;
 }

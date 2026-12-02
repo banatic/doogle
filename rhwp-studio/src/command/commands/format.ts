@@ -256,7 +256,9 @@ export const formatCommands: CommandDef[] = [
       const charProps = ih.getCharProperties();
       // 대화상자 열기 전 선택 범위를 저장 (대화상자 조작 중 선택이 풀릴 수 있음)
       const savedSel = ih.getSelection();
-      if (!savedSel) return;
+      // [doogle] 선택이 없으면 창이 아예 열리지 않았다(단추·Alt+L 무반응). 한컴처럼 열고, 고른 모양은
+      // 캐럿의 다음 입력 서식으로 예약한다(서식 도구 모음과 같은 'format-char' 경로 — 선택 없으면 예약).
+      const hasRange = !!savedSel && JSON.stringify(savedSel.start) !== JSON.stringify(savedSel.end);
       const dialog = new CharShapeDialog(services.wasm, services.eventBus);
       dialog.onApply = (mods) => {
         // fontName → fontId 변환 (WASM parse_char_shape_mods는 fontId만 인식)
@@ -265,7 +267,8 @@ export const formatCommands: CommandDef[] = [
           if (fontId >= 0) mods.fontId = fontId;
           delete mods.fontName;
         }
-        ih.applyCharPropsToRange(savedSel.start, savedSel.end, mods);
+        if (hasRange && savedSel) ih.applyCharPropsToRange(savedSel.start, savedSel.end, mods);
+        else services.eventBus.emit('format-char', mods);
       };
       dialog.onClose = () => ih.focus();
       dialog.show(charProps);
@@ -383,10 +386,18 @@ export const formatCommands: CommandDef[] = [
     id: 'format:bullet-shape',
     label: t('command.format.bulletShape.label'),
     canExecute: (ctx) => ctx.hasDocument,
-    execute(services) {
+    execute(services, params) {
       // 글머리표 버튼의 팝업을 프로그래밍적으로 열기
       const btn = document.getElementById('tb-bullet');
       if (btn) btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+      // [doogle] 원래 단추가 다른 리본 탭에 숨어 있으면(상자 0) 판이 창 왼쪽 위 구석에 떴다 — 누른 단추 밑으로 옮긴다.
+      const anchor = params?.anchorEl as HTMLElement | undefined;
+      const popup = document.querySelector<HTMLElement>('.bullet-popup');
+      if (btn && popup && anchor && btn.getBoundingClientRect().width === 0) {
+        const r = anchor.getBoundingClientRect();
+        popup.style.left = `${r.left}px`;
+        popup.style.top = `${r.bottom + 2}px`;
+      }
     },
   },
   {

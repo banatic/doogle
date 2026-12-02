@@ -37,7 +37,9 @@ const FALLBACK_MAX_SNAPSHOTS = 100;
 const BUDGET_HEADROOM = 2;
 
 function snapshotIdBudget(wasm: WasmBridge): number {
-  return (wasm.snapshotCapacity() ?? FALLBACK_MAX_SNAPSHOTS) - BUDGET_HEADROOM;
+  // [doogle] 기록 밖에서 같은 저장소를 쓰는 몫(wasm.snapshotReserve)도 뺀다 — 두글 에이전트의 지점 스냅샷
+  const reserve = Math.max(0, Number((wasm as { snapshotReserve?: number }).snapshotReserve) || 0);
+  return Math.max(2, (wasm.snapshotCapacity() ?? FALLBACK_MAX_SNAPSHOTS) - BUDGET_HEADROOM - reserve);
 }
 
 /** Undo/Redo 히스토리 관리 */

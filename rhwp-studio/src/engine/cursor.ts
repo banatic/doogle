@@ -47,6 +47,20 @@ type PictureSelectionRef = {
 };
 
 /** 커서 상태를 관리한다 */
+/** [doogle] 세로 이동 결과가 묻은 자리 그대로인가(표 경계에서 제자리). */
+function sameVerticalSpot(
+  r: { charOffset: number; paragraphIndex: number; parentParaIndex?: number; cellPath?: CellPathEntry[] },
+  q: DocumentPosition,
+): boolean {
+  if (r.charOffset !== q.charOffset || r.parentParaIndex !== q.parentParaIndex) return false;
+  const a = r.cellPath ?? [];
+  const b = q.cellPath ?? [];
+  if (a.length !== b.length) return false;
+  if (a.length === 0) return r.paragraphIndex === q.paragraphIndex;
+  return a.every((e, i) => e.controlIndex === b[i].controlIndex && e.cellIndex === b[i].cellIndex
+    && e.cellParaIndex === b[i].cellParaIndex);
+}
+
 export class CursorState {
   private position: DocumentPosition = { sectionIndex: 0, paragraphIndex: 0, charOffset: 0 };
   private rect: CursorRect | null = null;
@@ -880,24 +894,48 @@ export class CursorState {
     }
 
     try {
-      let result;
-      if ((queryPos.cellPath?.length ?? 0) > 0 && queryPos.parentParaIndex !== undefined) {
-        // cellPath가 있으면 1-depth 표/글상자도 경로 기반 API 사용
-        const pathJson = JSON.stringify(queryPos.cellPath);
-        result = this.wasm.moveVerticalByPath(
-          queryPos.sectionIndex, queryPos.parentParaIndex, pathJson,
-          queryPos.charOffset, delta, px,
-        );
-      } else {
-        const ppi = queryPos.parentParaIndex ?? 0xFFFFFFFF;
-        const ci = queryPos.controlIndex ?? 0xFFFFFFFF;
-        const cei = queryPos.cellIndex ?? 0xFFFFFFFF;
-        const cpi = queryPos.cellParaIndex ?? 0xFFFFFFFF;
-        result = this.wasm.moveVertical(
-          queryPos.sectionIndex, queryPos.paragraphIndex, queryPos.charOffset,
+      const query = (qp: DocumentPosition, flat: boolean) => {
+        if (!flat && (qp.cellPath?.length ?? 0) > 0 && qp.parentParaIndex !== undefined) {
+          // cellPath가 있으면 1-depth 표/글상자도 경로 기반 API 사용
+          const pathJson = JSON.stringify(qp.cellPath);
+          return this.wasm.moveVerticalByPath(
+            qp.sectionIndex, qp.parentParaIndex, pathJson,
+            qp.charOffset, delta, px,
+          );
+        }
+        const ppi = qp.parentParaIndex ?? 0xFFFFFFFF;
+        const ci = qp.controlIndex ?? 0xFFFFFFFF;
+        const cei = qp.cellIndex ?? 0xFFFFFFFF;
+        const cpi = qp.cellParaIndex ?? 0xFFFFFFFF;
+        return this.wasm.moveVertical(
+          qp.sectionIndex, qp.paragraphIndex, qp.charOffset,
           delta, px,
           ppi, ci, cei, cpi,
         );
+      };
+      let result = query(queryPos, false);
+      // [doogle] 표 위·아래 경계에서 갇히지 않게 한다. 경로 API 는 깊이 1 표의 첫 줄 ↑·끝 줄 ↓ 에서
+      // 제자리를 돌려주고(본문 탈출은 평면 API 몫 — cursor_rect.rs move_vertical_by_path_native),
+      // 안쪽 표도 품은 칸에 더 갈 문단이 없으면 제자리다. 그래서 화살표로 표 밖에 나갈 수 없었다.
+      // 제자리면 한 단계 바깥(안쪽 표 → 품은 칸의 그 문단, 깊이 1 표 → 평면 API)에서 다시 묻는다.
+      for (let q = queryPos, guard = 0; guard < 8 && sameVerticalSpot(result, q); guard++) {
+        const depth = q.cellPath?.length ?? 0;
+        if (depth >= 2 && q.parentParaIndex !== undefined) {
+          const outerPath = q.cellPath!.slice(0, -1);
+          let offset = 0;
+          if (delta > 0) {
+            try {
+              offset = this.wasm.getCellParagraphLengthByPath(q.sectionIndex, q.parentParaIndex, JSON.stringify(outerPath));
+            } catch { offset = 0; }
+          }
+          q = { ...q, cellPath: outerPath, charOffset: offset };
+          result = query(q, false);
+        } else if (depth === 1 && !q.isTextBox) {
+          result = query(q, true);
+          break;
+        } else {
+          break;
+        }
       }
 
       // 위치 갱신
@@ -1253,11 +1291,23 @@ export class CursorState {
     const { sectionIndex: sec, parentParaIndex: ppi, controlIndex: ci, cellPath } = pos;
     const useCellPath = (cellPath?.length ?? 0) > 1 || ((cellPath?.length ?? 0) > 0 && !this.isInTextBox());
 
-    let bboxes: { cellIdx: number; row: number; col: number }[];
+    // [doogle] 칸 사각형(getTableCellBboxes*)은 표 조판·쪽 배치를 다시 계산해, 큰 칸·중첩 표가 든 표에서
+    // 타자 뒤 Tab 한 번이 2~3초 멈췄다(issue1949 견본). 읽기 순서는 칸의 줄·칸 정보만으로 정해진다.
+    const bboxes: { cellIdx: number; row: number; col: number }[] = [];
     if (useCellPath && cellPath) {
-      bboxes = this.wasm.getTableCellBboxesByPath(sec, ppi!, JSON.stringify(cellPath));
+      const last = cellPath[cellPath.length - 1];
+      const head = cellPath.slice(0, -1);
+      const { cellCount } = this.wasm.getTableDimensionsByPath(sec, ppi!, JSON.stringify(cellPath));
+      for (let i = 0; i < cellCount; i++) {
+        const info = this.wasm.getCellInfoByPath(sec, ppi!, JSON.stringify([...head, { ...last, cellIndex: i, cellParaIndex: 0 }]));
+        bboxes.push({ cellIdx: i, row: info.row, col: info.col });
+      }
     } else {
-      bboxes = this.wasm.getTableCellBboxes(sec, ppi!, ci!);
+      const { cellCount } = this.wasm.getTableDimensions(sec, ppi!, ci!);
+      for (let i = 0; i < cellCount; i++) {
+        const info = this.wasm.getCellInfo(sec, ppi!, ci!, i);
+        bboxes.push({ cellIdx: i, row: info.row, col: info.col });
+      }
     }
 
     // cellIdx 기준으로 중복 제거 (다중 페이지 표에서 동일 셀이 여러 페이지에 나타남)

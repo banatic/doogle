@@ -32,6 +32,8 @@ export function isDirty(): boolean {
   return !!ctx && ctx.hasDocument && ctx.isDirty;
 }
 
+const isCurrentDirty = isDirty;
+
 function fileName(): string {
   return getDocState().name;
 }
@@ -46,6 +48,12 @@ function hasOpenModal(): boolean {
  * 문서를 다시 만지거나 시간이 다 되면 실패로 본다 — 나중에 저장했다고 창이 저절로 닫히지 않게.
  */
 function saveAndWait(): Promise<boolean> {
+  // 문서 탭: 저장을 시작한 문서의 상태를 본다 — 기다리는 사이 탭을 바꾸면 "지금 문서"는 다른 문서다
+  // (깨끗한 다른 문서를 보고 저장이 끝났다고 여기면, 아직 쓰는 중인 문서를 닫아 버린다).
+  const hub = getDocHub();
+  const session = hub?.current() ?? null;
+  // 앞서 시작한 저장이 끝나 깨끗해진 것을 이 저장의 끝으로 오인하지 않게, 진행 중인 저장이 없을 때만 "깨끗함"으로 본다
+  const isDirty = (): boolean => (session ? !session.disposed && (session.documentState.isDirty() || !!hub?.isSaving(session)) : isCurrentDirty());
   if (!run('file:save')) return Promise.resolve(false);
   return new Promise((resolve) => {
     const started = Date.now();
@@ -153,6 +161,9 @@ export async function replaceDocument(load: () => Promise<void>, failed = '문�
     await load();
     return true;
   } catch (error) {
+    // 사용자가 취소한 열기(암호 입력 취소·PDF 가져오기 취소)는 실패가 아니다 — 오류로 남기지 않는다
+    const cancelled = (error as { name?: string; code?: string } | null);
+    if (cancelled?.name === 'DocumentOpenCancelledError' || cancelled?.code === 'PDF_IMPORT_CANCELLED') return false;
     console.error(`[doogle] ${failed}`, error);
     if (!(error as { doogleShown?: boolean } | null)?.doogleShown) {
       notify(`${failed}: ${error instanceof Error ? error.message : String(error)}`);

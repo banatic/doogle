@@ -222,7 +222,8 @@ export function finishConnectorDrawing(
   const charOffset = pos.charOffset;
 
   try {
-    const result = this.wasm.createShapeControl({
+    // [doogle] 되돌리기 기록에 남긴다(InputHandler.createShapeRecorded)
+    const result = this.createShapeRecorded({
       sectionIdx: sec,
       paraIdx,
       charOffset,

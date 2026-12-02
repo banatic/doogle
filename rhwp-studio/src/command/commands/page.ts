@@ -7,6 +7,7 @@ import { ColumnSettingsDialog } from '@/ui/column-settings-dialog';
 import { NewNumberDialog } from '@/ui/new-number-dialog';
 import { InsertFieldInHeaderFooterCommand } from '@/engine/command';
 import { emitHeaderFooterModeChanged } from '@/engine/header-footer-mode';
+import { explainCommandFailure } from '@/ui/command-failure-notice';
 
 import { t } from '../../i18n/index.ts';
 function stub(id: string, label: string, icon?: string, shortcut?: string): CommandDef {
@@ -451,6 +452,9 @@ export const pageCommands: CommandDef[] = [
     execute(services) {
       const ih = services.getInputHandler();
       if (!ih) return;
+      // [doogle] 머리말·꼬리말·각주·표 칸·글상자 안에서는 캐럿 문단 번호가 그 안의 문단이라 같은 번호의 **본문**
+      // 문단이 칸 안 글자 자리에서 쪼개지고 쪽이 늘었다. 한컴처럼 그 자리에서는 쪽 나누기를 하지 않는다.
+      if (ih.isInSeparateCaretSpace() || ih.getCursorPosition().parentParaIndex !== undefined) return;
       const pos = ih.getPosition();
       try {
         ih.executeOperation({
@@ -514,6 +518,8 @@ export const pageCommands: CommandDef[] = [
     execute(services) {
       const ih = services.getInputHandler();
       if (!ih) return;
+      // [doogle] 쪽 나누기와 같은 이유 — 머리말·꼬리말·각주·표 칸·글상자 안에서는 단 나누기를 하지 않는다.
+      if (ih.isInSeparateCaretSpace() || ih.getCursorPosition().parentParaIndex !== undefined) return;
       const pos = ih.getPosition();
       try {
         ih.executeOperation({
@@ -584,7 +590,7 @@ export const pageCommands: CommandDef[] = [
           },
           meta: { actionId: 'page:col-left', domain: 'page', refresh: 'full', dirtyScope: 'document' },
         });
-      } catch (err) { console.warn('[page:col-left]', err); }
+      } catch (err) { console.warn('[page:col-left]', err); explainCommandFailure('다단(왼쪽)', err); /* [doogle] 무반응 대신 이유 알림 */ }
     },
   },
   {
@@ -605,7 +611,7 @@ export const pageCommands: CommandDef[] = [
           },
           meta: { actionId: 'page:col-right', domain: 'page', refresh: 'full', dirtyScope: 'document' },
         });
-      } catch (err) { console.warn('[page:col-right]', err); }
+      } catch (err) { console.warn('[page:col-right]', err); explainCommandFailure('다단(오른쪽)', err); /* [doogle] 무반응 대신 이유 알림 */ }
     },
   },
   {

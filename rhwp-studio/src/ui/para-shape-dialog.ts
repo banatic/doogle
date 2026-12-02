@@ -163,6 +163,9 @@ export class ParaShapeDialog {
     this.populateFromProps();
     this.switchTab(0);
     document.body.appendChild(this.overlay);
+    // [doogle] 창 안으로 초점을 옮긴다 — 안 옮기면 초점이 편집 입력에 남아 Esc 가 창을 닫지 못하고,
+    // 창이 떠 있는 동안 친 글자가 뒤의 문서에 들어갔다(글자 모양 창과 같은 동작).
+    setTimeout(() => this.marginLeftInput?.select(), 50);
   }
 
   hide(): void {

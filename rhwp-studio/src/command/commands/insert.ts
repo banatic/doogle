@@ -1,6 +1,7 @@
 import type { CommandDef } from '../types';
 import { hyperlinkCommand, editHyperlinkCommand, removeHyperlinkCommand } from './hyperlink';
 import { PicturePropsDialog } from '@/ui/picture-props-dialog';
+import { imageBytesForDocument } from '@/core/image-for-document';
 import { ChartDataDialog } from '@/ui/chart-data-dialog';
 import { chartTargetFromSelection, matchChartRef } from '@/core/chart-data-target';
 import { EquationEditorDialog } from '@/ui/equation-editor-dialog';
@@ -86,6 +87,13 @@ function insertNote(
 ): void {
   const ih = services.getInputHandler();
   if (!ih) return;
+  // [doogle] 엔진의 각주·미주 넣기는 본문 문단만 받는다. 표 칸·글상자·머리말·각주 안에서는 캐럿 문단 번호가
+  // 그 안의 문단이라, 그대로 넣으면 같은 번호의 **본문** 문단(엉뚱한 글자 자리)에 각주가 들어갔다. 막고 알린다.
+  const where = ih.getCursorPosition();
+  if (ih.isInSeparateCaretSpace() || where.parentParaIndex !== undefined || where.isTextBox) {
+    showToast({ message: `표 칸·글상자·머리말·각주 안에는 아직 ${kind === 'footnote' ? '각주' : '미주'}를 넣을 수 없습니다.`, durationMs: 2500 });
+    return;
+  }
   const pos = ih.getPosition();
   let result: { ok: boolean; paraIdx: number; controlIdx: number } | undefined;
   ih.executeOperation({
@@ -113,6 +121,11 @@ export const insertCommands: CommandDef[] = [
       // [doogle] doogle.html 에는 #tb-shape 가 없다 — 그때만 부른 단추(anchorEl)에 붙인다.
       const anchor = document.getElementById('tb-shape') ?? (params?.anchorEl as HTMLElement | undefined);
       if (!anchor) return;
+      // [doogle] 머리말·꼬리말·각주 안에서는 도형을 넣을 수 없다(엔진 경로 없음) — 그리기 전에 알린다.
+      if (services.getInputHandler()?.isInSeparateCaretSpace()) {
+        showToast({ message: '머리말·꼬리말·각주 안에는 아직 도형·글상자를 넣을 수 없습니다.', durationMs: 2500 });
+        return;
+      }
       showShapePicker(anchor, {
         onSelect(type: ShapeType) {
           const ih = services.getInputHandler();
@@ -137,8 +150,9 @@ export const insertCommands: CommandDef[] = [
         if (!file) return;
         let objectUrl = '';
         try {
-          const data = new Uint8Array(await file.arrayBuffer());
-          const ext = file.name.split('.').pop()?.toLowerCase() || 'png';
+          // [doogle] WebP 는 PNG 로 바꿔 담는다(core/image-for-document.ts)
+          const { data, ext } = await imageBytesForDocument(file, new Uint8Array(await file.arrayBuffer()),
+            file.name.split('.').pop()?.toLowerCase() || 'png');
           const img = new Image();
           objectUrl = URL.createObjectURL(file);
           await new Promise<void>((resolve, reject) => {
@@ -179,6 +193,11 @@ export const insertCommands: CommandDef[] = [
     execute(services) {
       const ih = services.getInputHandler();
       if (!ih) return;
+      // [doogle] 도형과 같은 이유 — 머리말·꼬리말·각주 안에서는 막고 알린다.
+      if (ih.isInSeparateCaretSpace()) {
+        showToast({ message: '머리말·꼬리말·각주 안에는 아직 도형·글상자를 넣을 수 없습니다.', durationMs: 2500 });
+        return;
+      }
       ih.enterTextboxPlacementMode();
     },
   },
@@ -191,6 +210,12 @@ export const insertCommands: CommandDef[] = [
     execute(services) {
       const ih = services.getInputHandler();
       if (!ih) return;
+      // [doogle] 머리말·꼬리말·각주 편집 중에는 캐럿 문단 번호가 그 영역의 문단이라, 그대로 넣으면 같은 번호의
+      // **본문** 문단에 수식이 들어갔다. 그 영역에 수식을 넣는 엔진 경로가 없으니 막고 알린다.
+      if (ih.isInSeparateCaretSpace()) {
+        showToast({ message: '머리말·꼬리말·각주 안에는 아직 수식을 넣을 수 없습니다.', durationMs: 2500 });
+        return;
+      }
       const pos = ih.getPosition();
       // 본문 전용 — 표 셀 내부에서는 실행하지 않음
       if ((pos as any).cellIndex !== undefined && (pos as any).cellIndex >= 0) return;
@@ -213,6 +238,22 @@ export const insertCommands: CommandDef[] = [
       if (!result) return;
       equationEditorDialog ??= new EquationEditorDialog(services.wasm, services.eventBus, services);
       equationEditorDialog.open(pos.sectionIndex, result.paraIdx, result.controlIdx);
+      // [doogle] 확인 없이 닫으면(취소·Esc·×) 방금 넣은 빈 수식을 되돌린다 — 남겨 두면 본문에 빈 수식 개체가 생겼다.
+      equationEditorDialog.afterClose = (applied) => { if (!applied) ih.performUndo(); };
+      // [doogle] 확인하면 빈 수식 넣기를 되돌리고 최종 값으로 다시 한 번에 넣는다 — 종전에는 '넣기'와 '고치기'가
+      // 따로 기록돼 되돌리기를 두 번 해야 수식이 사라졌다(한컴은 한 번).
+      equationEditorDialog.commitNew = (props) => {
+        ih.performUndo();
+        ih.executeOperation({
+          kind: 'snapshot',
+          operationType: 'insertEquation',
+          operation: (wasm) => {
+            const r = wasm.insertEquation(pos.sectionIndex, pos.paragraphIndex, pos.charOffset, props.script, props.fontSize, props.color);
+            if (!r.ok) throw new Error('[insert:equation] 삽입 실패');
+            return pos;
+          },
+        });
+      };
     },
   },
   {
@@ -476,6 +517,13 @@ export const insertCommands: CommandDef[] = [
       if (!ih) return;
       const ref = ih.getSelectedPictureRef();
       if (!ref || ref.type === 'equation' || ref.type === 'group') return;
+      // [doogle] 도형·선·OLE 캡션은 캡션 글 편집 경로가 없다 — 캡션을 만든 뒤 캐럿을 글상자처럼 넣어, 그다음
+      // 타자가 "Shape 에 텍스트 박스가 없다" 오류로 실패하고 편집 오류 경계가 문서 세션을 막았다(이후 모든 편집
+      // 무반응). 엔진 경로가 생길 때까지 막고 알린다.
+      if (ref.type !== 'image') {
+        showToast({ message: '도형에는 아직 캡션을 넣을 수 없습니다.', durationMs: 2500 });
+        return;
+      }
       // 현재 캡션 상태 조회
       let props: any;
       try {

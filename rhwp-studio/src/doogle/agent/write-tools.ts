@@ -1871,22 +1871,35 @@ const insertImage: WriteHandler = (w, args) => {
   else if (typeof hMm === 'number') { widthHu = Math.round(mmToHu(hMm) * widthHu / heightHu); heightHu = mmToHu(hMm); }
   else if (bodyHu > 0 && widthHu > bodyHu) { heightHu = Math.round(heightHu * bodyHu / widthHu); widthHu = bodyHu; }
   const pathJson = cell ? JSON.stringify(engine.cellPath(cell, paraIdx)) : '';
-  const r = engine.json<{ paraIdx: number; controlIdx: number }>('insertPicture',
-    sectionIdx, cell ? cell.paraIdx : paraIdx, offset, pathJson, bytes, widthHu, heightHu, nw, nh, ext, String(args['description'] ?? ''), undefined, undefined);
+  // [E2E] 엔진의 insertPicture 는 이제 한컴 기본값대로 "글자처럼 취급 끔 · 종이 기준 · 오프셋 0" 으로 넣는다 —
+  // 오프셋을 안 주면 그림이 종이 왼쪽 위 구석(여백 밖)에 붙는다. 표 칸이면 칸이 아니라 표를 둔 본문 문단에 띄운다.
+  // 그래서 칸은 칸 문단에 넣는 insertPictureInCell 을 쓰고, 기본(inline)은 넣은 뒤 글자처럼 취급을 켠다.
+  const inCellApi = !!cell && engine.has('insertPictureInCell') && engine.has('setCellPicturePropertiesByPath');
+  const r = inCellApi
+    ? engine.json<{ paraIdx: number; controlIdx: number }>('insertPictureInCell',
+      sectionIdx, cell!.paraIdx, offset, pathJson, bytes, widthHu, heightHu, nw, nh, ext, String(args['description'] ?? ''), undefined, undefined)
+    : engine.json<{ paraIdx: number; controlIdx: number }>('insertPicture',
+      sectionIdx, cell ? cell.paraIdx : paraIdx, offset, pathJson, bytes, widthHu, heightHu, nw, nh, ext, String(args['description'] ?? ''), undefined, undefined);
   engine.invalidate();
-  if (args['positionMode'] === 'floating') {
-    const props: Record<string, unknown> = {
+  const props: Record<string, unknown> = args['positionMode'] === 'floating'
+    ? {
       treatAsChar: false,
       textWrap: WRAP[(args['wrap'] as string) ?? 'square'] ?? 'Square',
       horzRelTo: RELATIVE_TO[(args['relativeTo'] as string) ?? 'paragraph'] ?? 'Para',
       vertRelTo: RELATIVE_TO[(args['relativeTo'] as string) ?? 'paragraph'] ?? 'Para',
       horzOffset: mmToHu(typeof args['xMm'] === 'number' ? args['xMm'] as number : 0),
       vertOffset: mmToHu(typeof args['yMm'] === 'number' ? args['yMm'] as number : 0),
-    };
-    engine.json('setPictureProperties', sectionIdx, r.paraIdx, r.controlIdx, JSON.stringify(props));
-  }
+    }
+    : { treatAsChar: true };
+  if (inCellApi) engine.json('setCellPicturePropertiesByPath', sectionIdx, cell!.paraIdx, pathJson, r.controlIdx, JSON.stringify(props));
+  else engine.json('setPictureProperties', sectionIdx, r.paraIdx, r.controlIdx, JSON.stringify(props));
+  engine.invalidate();
   w.touches.push(textTouch(sectionIdx, paraIdx, paraIdx, 0, cell, offset));
-  return { paraIdx: r.paraIdx, controlIdx: r.controlIdx, widthMm: Math.round(widthHu / 2.8346) / 100, heightMm: Math.round(heightHu / 2.8346) / 100 };
+  return {
+    ...(inCellApi ? { paraIdx, controlIdx: r.controlIdx, cell: { paraIdx: cell!.paraIdx, controlIdx: cell!.controlIdx, cellIdx: cell!.cellIdx } } : { paraIdx: r.paraIdx, controlIdx: r.controlIdx }),
+    positionMode: args['positionMode'] === 'floating' ? 'floating' : 'inline',
+    widthMm: Math.round(widthHu / 2.8346) / 100, heightMm: Math.round(heightHu / 2.8346) / 100,
+  };
 };
 
 export const WRITE_HANDLERS: Readonly<Record<string, WriteHandler>> = Object.freeze({

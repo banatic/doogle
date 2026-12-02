@@ -77,6 +77,9 @@ export class ContextMenu {
       menu.appendChild(row);
     }
 
+    // [doogle] 항목을 누를 때 초점이 편집기에서 빠져나가지 않게 한다 — 차림표는 초점을 받을 수 없는
+    // div 라 누르면 초점이 body 로 가서, 명령(예: 표 지우기) 뒤 이어 친 글자가 문서에 들어가지 않았다.
+    menu.addEventListener('mousedown', (e) => e.preventDefault());
     document.body.appendChild(menu);
     this.el = menu;
 

@@ -23,6 +23,7 @@
 
 import type { WasmBridge } from '@/core/wasm-bridge';
 import type { EventBus } from '@/core/event-bus';
+import { explainCommandFailure } from './command-failure-notice';
 import type { CommandServices } from '@/command/types';
 import type { CharProperties, ParaProperties } from '@/core/types';
 import { ModalDialog } from './dialog';
@@ -294,6 +295,7 @@ export class StyleDialog extends ModalDialog {
       this.updateInfo();
     } catch (err) {
       console.warn('[StyleDialog] 삭제 실패:', err);
+      explainCommandFailure('스타일 지우기', err); // [doogle] 무반응 대신 이유 알림
     }
   }
 

@@ -107,6 +107,10 @@ export class Backstage {
   open(from: HTMLElement): void {
     if (this.root) return;
     this.returnFocus = from;
+    // 마우스로 열면(탭 누르기는 mousedown 기본 동작을 막는다) 초점이 편집 입력에 남아 있다 — 닫을 때 그리로
+    // 돌려준다. 파일 탭 단추로 돌려주면 닫은 뒤 친 글자가 어디에도 안 들어갔다.
+    const prev = document.activeElement;
+    this.editorFocus = prev instanceof HTMLElement && prev !== document.body && !from.contains(prev) ? prev : null;
     refreshRecentDocs();
 
     const root = document.createElement('div');
@@ -156,6 +160,15 @@ export class Backstage {
     });
     document.getElementById('studio-root')?.appendChild(root) ?? document.body.appendChild(root);
     this.root = root;
+    // 빈 곳을 누르면 초점이 body 로 빠져 root 의 keydown 이 Esc 를 못 받았다 — 문서 단계에서도 받는다.
+    this.onDocKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || !this.root || this.root.contains(document.activeElement)) return;
+      if (document.querySelector('.modal-overlay')) return; // 백스테이지에서 연 대화 상자가 먼저 받는다
+      e.preventDefault();
+      e.stopPropagation();
+      this.close();
+    };
+    document.addEventListener('keydown', this.onDocKey, true);
     from.setAttribute('aria-expanded', 'true');
     (nav.querySelector<HTMLElement>('.dg-bs-item:not([aria-disabled="true"])') ?? back).focus();
   }
@@ -166,9 +179,19 @@ export class Backstage {
     (root as HTMLElement & { _dgCleanup?: () => void })._dgCleanup?.();
     root.remove();
     this.root = null;
+    if (this.onDocKey) document.removeEventListener('keydown', this.onDocKey, true);
+    this.onDocKey = null;
     this.returnFocus?.setAttribute('aria-expanded', 'false');
-    if (restoreFocus) this.returnFocus?.focus();
+    if (restoreFocus) {
+      const editor = this.editorFocus;
+      if (editor?.isConnected) editor.focus({ preventScroll: true });
+      else this.returnFocus?.focus();
+    }
+    this.editorFocus = null;
   }
+
+  private editorFocus: HTMLElement | null = null;
+  private onDocKey: ((e: KeyboardEvent) => void) | null = null;
 
   // ── 왼쪽 열 ───────────────────────────────────────────
   private buildNav(nav: HTMLElement): void {

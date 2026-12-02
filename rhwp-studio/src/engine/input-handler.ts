@@ -23,6 +23,7 @@ import { chartTargetFromSelection, matchChartRef } from '@/core/chart-data-targe
 import type { SelectedOleRefLike } from '@/core/chart-data-target';
 import { VirtualScroll } from '@/view/virtual-scroll';
 import { ViewportManager } from '@/view/viewport-manager';
+import { visibleBandY } from '@/view/visible-band'; // [doogle] 유리 리본의 보이는 띠
 import type {
   DocumentPosition,
   CharProperties,
@@ -64,6 +65,8 @@ import { CaretLayoutReveal } from './caret-layout-reveal';
 import { emitHeaderFooterModeChanged } from './header-footer-mode';
 import { CellBlockLetterImeGuard } from '@/command/contextual-shortcut';
 import { ImeNavigationGuard } from './ime-navigation-guard';
+// [doogle] 표 안의 표 지우기·오려 두기 — 경로 API 로 그 표만
+import { tableOps, tableTargetFromRef } from './table-target';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const DRAG_SCROLL_EDGE_PX = 48;
@@ -712,13 +715,19 @@ export class InputHandler {
 
     // mutation 직후에는 VirtualScroll이 이전 쪽 배치일 수 있다. 완료 시점의 현재 선택을
     // 다시 투영한다. 선택 삭제 undo도 포함하되, 캐럿 자동 스크롤 예약과는 분리한다.
-    eventBus.on('document-layout-refreshed', () => {
+    eventBus.on('document-layout-refreshed', (payload) => {
       const revealCaret = this.caretLayoutReveal.consume();
       if (!this.active) return;
+      // [doogle] 렌더러 재선택·Canvas 측정 갱신 뒤에는 글자 폭이 바뀌어 줄이 다시 짜였을 수 있다 — 엔진의
+      // 캐럿 자리가 옮겨 가므로 캐럿 사각형을 다시 읽어야 한다. 종전에는 옛 사각형으로 놓아 화면 캐럿이
+      // 마지막 글자에 겹친 채 남았다(측정 준비를 미룬 편집 뒤 quiet 재선택).
+      const source = (payload as { source?: string } | undefined)?.source;
+      const relaidOut = source === 'renderer-reselection' || source === 'canvas-metrics';
       if (revealCaret) {
         this.cursor.updateRect();
         this.updateCaret();
       } else {
+        if (relaidOut) this.cursor.updateRect();
         // 비동기 시작 시의 선택을 보관하지 않는다. 그동안 변경·해제된 선택도 반영하며
         // anchor/focus와 사용자가 스크롤한 위치는 바꾸지 않는다.
         this.caret.updatePosition(this.viewportManager.getZoom());
@@ -1247,7 +1256,7 @@ export class InputHandler {
     const charOffset = cursorPos.charOffset;
 
     try {
-      const result = this.wasm.createShapeControl({
+      const result = this.createShapeRecorded({
         sectionIdx: sec,
         paraIdx,
         charOffset,
@@ -1271,6 +1280,65 @@ export class InputHandler {
     }
 
     this.cancelPolygonDrawing();
+  }
+
+  /**
+   * [doogle] 도형 만들기를 되돌리기 기록에 남기며 실행한다. 예전에는 createShapeControl 을 바로 불러 기록이 없었다 —
+   * Ctrl+Z 가 도형을 지우지 못하고 그 앞의 편집(친 글자)을 대신 지웠고, 이후 되돌리기 오프셋도 어긋났다.
+   * 실패하거나 편집 모드 게이트로 작업이 버려지면 { ok: false } 를 돌려준다.
+   */
+  private createShapeRecorded(params: Record<string, unknown>): { ok: boolean; paraIdx: number; controlIdx: number } {
+    let result: { ok: boolean; paraIdx: number; controlIdx: number } = { ok: false, paraIdx: -1, controlIdx: -1 };
+    // 머리말·꼬리말·각주 편집 중에는 캐럿 문단 번호가 그 영역의 문단이라 같은 번호의 **본문** 문단에 도형이
+    // 들어갔다. 그 영역에 도형을 넣는 엔진 경로가 없으니 막고 알린다.
+    if (this.isInSeparateCaretSpace()) {
+      showToast({ message: '머리말·꼬리말·각주 안에는 아직 도형·글상자를 넣을 수 없습니다.', durationMs: 2500 });
+      return result;
+    }
+    const pos = this.cursor.getPosition();
+    // 표 칸·글상자 안 캐럿이면 문단 번호·글자 자리가 그 안의 것이라, 같은 번호의 본문 문단 엉뚱한 글자 자리에
+    // 개체 표식이 들어갔다. 엔진 도형 만들기는 본문 문단만 받으므로 그 표·글상자를 지닌 본문 문단 처음에 붙인다
+    // (도형 자리는 종이 기준 오프셋이라 그려진 자리는 그대로다).
+    const anchor = pos.parentParaIndex !== undefined
+      ? { ...params, paraIdx: pos.parentParaIndex, charOffset: 0 }
+      : params;
+    this.executeOperation({
+      kind: 'snapshot',
+      operationType: 'createShape',
+      operation: (wasm: WasmBridge) => {
+        result = wasm.createShapeControl(anchor);
+        if (!result.ok) throw new Error('도형 만들기 실패');
+        return pos;
+      },
+    });
+    return result;
+  }
+
+  /** [doogle] 새로 만든 글상자 안 첫 자리로 캐럿을 옮긴다(글상자 안 누르기와 같은 길). 못 찾으면 false. */
+  private enterNewTextboxText(sec: number, ppi: number, ci: number): boolean {
+    try {
+      const around = this.cursor.getRect()?.pageIndex ?? 0;
+      for (const pg of [around, around + 1, around - 1]) {
+        if (pg < 0 || pg >= this.wasm.pageCount) continue;
+        const c = this.wasm.getPageControlLayout(pg).controls
+          .find((x) => x.secIdx === sec && x.paraIdx === ppi && x.controlIdx === ci
+            && x.cellIdx === undefined && !x.headerFooter && !x.noteRef);
+        if (!c) continue;
+        const hit = this.wasm.hitTest(pg, c.x + Math.min(8, c.w / 2), c.y + Math.min(8, c.h / 2));
+        if (!hit.isTextBox || hit.parentParaIndex !== ppi || hit.controlIndex !== ci) return false;
+        this.exitPictureObjectSelectionIfNeeded();
+        this.cursor.clearSelection();
+        this.cursor.moveToHit(hit);
+        this.cursor.resetPreferredX();
+        this.active = true;
+        this.updateCaret();
+        this.textarea.focus();
+        return true;
+      }
+    } catch (err) {
+      console.warn('[InputHandler] 새 글상자 안으로 캐럿 옮기기 실패:', err);
+    }
+    return false;
   }
 
   /** 다각형 그리기: 취소 */
@@ -1516,7 +1584,7 @@ export class InputHandler {
       //   (InFrontOfText)로 생성한다. 그래야 글상자 위 어울림(Square) 이미지가 글상자 뒤로 가고
       //   (plane 3>2), 로드된 기존 글상자(이미 floating)와도 정합한다.
       const isTextbox = this.shapePlacementType === 'textbox';
-      const result = this.wasm.createShapeControl({
+      const result = this.createShapeRecorded({
         sectionIdx: sec,
         paraIdx,
         charOffset,
@@ -1529,7 +1597,11 @@ export class InputHandler {
         lineFlipY,
         ...(isTextbox ? { treatAsChar: false, textWrap: 'InFrontOfText' } : {}),
       });
-      if (result.ok) {
+      // [doogle] 한컴처럼 글상자는 그리자마자 그 안에 캐럿을 둔다 — 개체 선택으로 두면 바로 친 글자가
+      // 글상자가 아니라 본문의 원래 캐럿 자리(대개 화면 밖)에 들어갔다.
+      if (result.ok && isTextbox && this.enterNewTextboxText(sec, result.paraIdx, result.controlIdx)) {
+        this.eventBus.emit('document-changed');
+      } else if (result.ok) {
         this.eventBus.emit('document-changed');
         // 생성된 도형을 선택 상태로 진입
         const selType = (this.shapePlacementType === 'line' || this.shapePlacementType.startsWith('connector-')) ? 'line' : 'shape';
@@ -1778,9 +1850,11 @@ export class InputHandler {
   }
 
   private getTextSelectionDragScrollDeltaY(): number {
-    const rect = this.container.getBoundingClientRect();
-    const topEdge = rect.top + DRAG_SCROLL_EDGE_PX;
-    const bottomEdge = rect.top + this.container.clientHeight - DRAG_SCROLL_EDGE_PX;
+    // [doogle] 보이는 띠 기준 — 상자 위 끝 + (유리 리본이 줄인) clientHeight 로 재면 띠가 리본 높이만큼 위로
+    // 어긋나, 보이는 영역 아래쪽 약 200px 에서 끌기만 해도 저절로 스크롤되고 리본 바로 밑에서는 위로 스크롤되지 않았다.
+    const band = visibleBandY(this.container);
+    const topEdge = band.top + DRAG_SCROLL_EDGE_PX;
+    const bottomEdge = band.bottom - DRAG_SCROLL_EDGE_PX;
     const clientY = this.dragLastClientY;
 
     if (clientY < topEdge) {
@@ -2278,7 +2352,10 @@ export class InputHandler {
       charOffset: this.wasm.logicalToTextOffset(anchor.sectionIndex, anchor.paragraphIndex, anchor.charOffset),
     } : anchor;
     // 서식 범위는 텍스트 자리지만 예약은 갱신 전후의 논리 캐럿을 따른다.
-    const previous = this.compositionBodyLogical ? this.cursor.getPosition() : anchor;
+    // [doogle] 일반 조합도 캐럿 기준이다. 조합 앵커는 첫 갱신에서만 예약 지점과 같고, 두 번째
+    // 갱신부터(ㄱ→가) 예약은 이미 앵커+이전 조합 길이로 옮겨 가 있다. 앵커를 넘기면
+    // advancePendingCharShapeAnchor 가 "낡은 예약"으로 보고 지워, 확정한 한글이 서식을 잃었다.
+    const previous = this.cursor.getPosition();
     applyCharShapeModsToRange(this.wasm, textAnchor, textAnchor.charOffset, textAnchor.charOffset + count, props);
     this.advancePendingCharShapeAnchor(previous, { ...anchor, charOffset: anchor.charOffset + count });
   }
@@ -2425,6 +2502,17 @@ export class InputHandler {
 
   /** 커서 위치의 글자 서식을 조회한다. 선택이 있으면 선택 첫 글자, 없으면 캐럿 앞 글자 기준. */
   private getCharPropertiesAtCursor(): CharProperties {
+    const props = this.getCharPropertiesAtCursorInDocument();
+    // [doogle] 선택이 없으면 예약 서식(선택 없이 누른 Ctrl+B·Ctrl+] 등)을 얹어 읽는다. 문서 글자만 보면
+    // Ctrl+] 를 여러 번 눌러도 매번 문서 크기+1pt 로만 예약되고(10→11pt), Ctrl+B 두 번이 풀리지 않았다.
+    if (!this.cursor.isInHeaderFooter() && !this.getNonEmptySelection()) {
+      const pending = this.getPendingCharShape();
+      if (pending) return { ...props, ...pending };
+    }
+    return props;
+  }
+
+  private getCharPropertiesAtCursorInDocument(): CharProperties {
     if (this.cursor.isInHeaderFooter()) {
       const selection = this.getNonEmptyHeaderFooterSelection();
       const paraIdx = selection?.start.paraIdx ?? this.cursor.hfParaIdx;
@@ -3644,7 +3732,7 @@ export class InputHandler {
   }
 
   /** 셀 내부 단일 텍스트 편집 후 처리: 현재 페이지 canvas만 갱신한다. */
-  private afterPageLocalEdit(): void {
+  private afterPageLocalEdit(insertedText?: string): void {
     const focusedPagePatch = this.pendingFocusedPagePatch;
     this.pendingFocusedPagePatch = null;
     if (this.flushDeferredPaginationForCellOverflow()) return;
@@ -3657,6 +3745,8 @@ export class InputHandler {
       this.eventBus.emit('document-page-invalidated', {
         pageIndex,
         reason: 'text-edit',
+        // [doogle] 넣은 글(지우기면 없음) — CanvasView 가 측정 준비를 미뤄도 되는지 본다
+        ...(insertedText !== undefined ? { insertedText } : {}),
         ...(focusedPagePatch?.pageIndex === pageIndex ? { focusedPagePatch } : {}),
       });
     } else {
@@ -3832,7 +3922,7 @@ export class InputHandler {
       return;
     }
     if (this.shouldUsePageLocalRefresh('insertText', beforePos, afterPos, pageLocalOptions)) {
-      this.afterPageLocalEdit();
+      this.afterPageLocalEdit(pageLocalOptions.insertedText);
     } else {
       this.afterEdit();
     }
@@ -3859,7 +3949,7 @@ export class InputHandler {
         this.updateCaret();
         return;
       case 'pageLocal':
-        this.afterPageLocalEdit();
+        this.afterPageLocalEdit(pageLocalOptions.insertedText);
         return;
       case 'full':
         this.afterEdit();
@@ -3867,7 +3957,7 @@ export class InputHandler {
       case 'auto':
       default:
         if (this.shouldUsePageLocalRefresh(commandType, beforePos, afterPos, pageLocalOptions)) {
-          this.afterPageLocalEdit();
+          this.afterPageLocalEdit(pageLocalOptions.insertedText);
         } else {
           this.afterEdit();
         }
@@ -5922,16 +6012,13 @@ export class InputHandler {
     if (this.cursor.isInTableObjectSelection()) {
       const ref = this.cursor.getSelectedTableRef();
       if (!ref) return;
-      if (ref.cellPath && ref.cellPath.length > 1) {
-        this.cursor.moveOutOfSelectedTable();
-        this.eventBus.emit('table-object-selection-changed', false);
-        this.updateCaret();
-        return;
-      }
+      // [doogle] 안쪽 표(경로 깊이 2+)도 지운다 — 예전에는 바깥 칸으로 나가기만 하고 아무것도 지우지 않았다.
+      // 경로 API 로 그 표만 지운다(평면 deleteTableControl 은 최외곽 표를 지운다).
+      const target = tableTargetFromRef(ref);
       this.cursor.moveOutOfSelectedTable();
       this.eventBus.emit('table-object-selection-changed', false);
       this.executeOperation({ kind: 'snapshot', operationType: 'deleteTable', operation: (wasm: WasmBridge) => {
-        wasm.deleteTableControl(ref.sec, ref.ppi, ref.ci);
+        tableOps.deleteTable(wasm, target);
         return this.cursor.getPosition();
       }});
       return;
@@ -6186,7 +6273,9 @@ export class InputHandler {
       // 스타일에는 글자 모양도 포함된다. 중첩 셀 스타일은 별도 경로가 필요하다.
       if (targets.length === 0 || targets.some(target => target.kind === 'cellPath')) return;
       const cursorBefore = this.cursor.getPosition();
-      const operation = (wasm: WasmBridge): DocumentPosition => {
+      // [doogle] 여러 문단에 스타일을 걸 때 문단마다 전체 조판하지 않게 한 묶음으로 조판한다
+      // (전체 선택 25쪽에 3분 넘게 멈췄다). 코어 apply_style 이 배치를 따른다.
+      const operation = (wasm: WasmBridge): DocumentPosition => wasm.runInBatch(() => {
         for (const target of targets) {
           if (target.kind === 'body') {
             wasm.applyStyle(target.sec, target.para, styleId);
@@ -6203,7 +6292,7 @@ export class InputHandler {
           );
         }
         return { ...cursorBefore };
-      };
+      });
       this.executeOperation({ kind: 'snapshot', operationType: 'applyStyle', operation });
     } catch (err) {
       console.warn('[InputHandler] applyStyle 실패:', err);
@@ -6224,7 +6313,17 @@ export class InputHandler {
 
       // 현재 개요 수준 파싱 (개요 1~7)
       const match = currentStyle.name.match(/^개요\s*(\d)$/);
-      if (!match) return; // 개요 스타일이 아니면 무시
+      if (!match) {
+        // [doogle] 개요 스타일이 아닌 번호·글머리표 문단은 문단 수준(paraLevel)을 옮긴다 — 한컴의
+        // 한 수준 증가/감소. 종전에는 그냥 무시해 리본 "번호·글머리표" 묶음의 수준 단추가 무반응이었다.
+        // delta 는 개요 번호와 같은 방향이다(증가 = 위 수준 = 값이 작아짐).
+        const props = this.getParaProperties();
+        if (!props.headType || props.headType === 'None') return;
+        const cur = props.paraLevel ?? 0;
+        const next = Math.min(6, Math.max(0, cur + delta));
+        if (next !== cur) this.applyParaFormat({ paraLevel: next });
+        return;
+      }
 
       const currentLevel = parseInt(match[1], 10);
       const targetLevel = currentLevel + delta;

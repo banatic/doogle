@@ -15,6 +15,7 @@
  * 넣으려다 실패하면 핸들 없이 기록하고, 데스크탑의 최근 문서 카드는 경로로 다시 연다.
  */
 import * as desk from '../ui/desk-bridge.ts';
+import { getDocHub } from '../workspace/hub-ref.ts';
 
 /** 문서 경로를 알리는 window 이벤트 (shell/doc-state.ts 의 DOC_PATH_EVENT 와 같은 이름) */
 const DOC_PATH_EVENT = 'doogle:doc-path';
@@ -101,6 +102,13 @@ export function installNativeSavePicker(): void {
   target.showSaveFilePicker = async (options) => {
     const path = await desk.pickSaveFile(options?.suggestedName);
     if (!path) throw new DOMException('저장을 취소했습니다', 'AbortError');
+    // 문서 탭: 다른 탭에 열린 파일을 저장 자리로 고르면 거절한다 — 그 파일을 이 문서로 덮으면 두 탭이 한 파일을
+    // 가리키고, 나중에 그 탭을 저장하면 서로의 내용을 지운다(한컴 한글도 열린 문서 이름으로는 저장하지 않는다).
+    const hub = getDocHub();
+    const current = hub?.current() ?? null;
+    const taken = hub?.sessions.find((s) => s !== current && !s.disposed
+      && isDeskFileHandle(s.wasm.currentFileHandle) && pathKey(s.wasm.currentFileHandle.path) === pathKey(path));
+    if (taken) throw new Error(`"${desk.baseName(path)}" 은(는) 다른 탭에 열려 있는 문서입니다. 그 탭을 닫거나 다른 이름을 고르세요.`);
     return deskFileHandle(path);
   };
 }

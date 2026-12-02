@@ -358,6 +358,12 @@ export class WasmBridge {
 
   get canvasMetricFontGeneration(): number { return this.canvasFontGeneration; }
 
+  /** [doogle] 마지막 Canvas 측정 전체 수집의 요청 수(모르면 null) — 편집 중 측정 준비를 미룰 수 있는지 본다 */
+  get canvasMetricLastRequestCount(): number | null { return this.canvasMetrics.lastRequestCount; }
+
+  /** [doogle] 마지막 Canvas 측정 전체 수집에서 측정을 요청한 글자들 */
+  get canvasMetricLastRequestClusters(): ReadonlySet<string> { return this.canvasMetrics.lastRequestClusters; }
+
   /** Discard suspect measurements without manufacturing an external font change. */
   invalidateCanvasMetrics(): void {
     this.canvasMetrics.invalidate();
@@ -1761,6 +1767,16 @@ export class WasmBridge {
     return this.doc.textToLogicalOffset(sec, para, textOffset);
   }
 
+  /**
+   * [doogle] 셀(중첩 포함) 문단의 캐럿 논리 오프셋 → 글자 오프셋. 칸 문단에 글자가 아닌 것(인라인 개체 자리)이
+   * 있으면 둘이 어긋난다. 옛 엔진에 없으면 null.
+   */
+  logicalToTextOffsetInCellByPath(sec: number, parentPara: number, pathJson: string, logicalOffset: number): number | null {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    const fn = (this.doc as any).logicalToTextOffsetInCellByPath;
+    return typeof fn === 'function' ? fn.call(this.doc, sec, parentPara, pathJson, logicalOffset) : null;
+  }
+
   logicalToTextOffset(sec: number, para: number, logicalOffset: number): number {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return this.doc.logicalToTextOffset(sec, para, logicalOffset);
@@ -2309,6 +2325,69 @@ export class WasmBridge {
     );
   }
 
+  // [doogle] 셀 경로 표(표 안의 표)의 구조·속성 편집. 경로 규약은 resizeTableCellsByPath 와 같다 —
+  // 마지막 항목의 controlIndex 가 대상 표. 깊이 1 이면 엔진이 평면 API 에 위임한다.
+  // 평면 API(insertTableRow 등)는 (sec, ppi, ci) 로 최외곽 표만 가리켜, 안쪽 표에서 부르면 바깥 표가 바뀐다.
+  private tablePathCall(name: string, ...args: unknown[]): any {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    const fn = (this.doc as any)[name];
+    if (typeof fn !== 'function') throw new Error(`이 엔진 빌드에는 ${name} 이 없습니다 (WASM 재빌드 필요)`);
+    return JSON.parse(fn.apply(this.doc, args));
+  }
+
+  insertTableRowByPath(sec: number, parentPara: number, pathJson: string, rowIdx: number, below: boolean): { ok: boolean; rowCount: number; colCount: number } {
+    return this.tablePathCall('insertTableRowByPath', sec, parentPara, pathJson, rowIdx, below);
+  }
+
+  insertTableColumnByPath(sec: number, parentPara: number, pathJson: string, colIdx: number, right: boolean): { ok: boolean; rowCount: number; colCount: number } {
+    return this.tablePathCall('insertTableColumnByPath', sec, parentPara, pathJson, colIdx, right);
+  }
+
+  deleteTableRowByPath(sec: number, parentPara: number, pathJson: string, rowIdx: number): { ok: boolean; rowCount: number; colCount: number } {
+    return this.tablePathCall('deleteTableRowByPath', sec, parentPara, pathJson, rowIdx);
+  }
+
+  deleteTableColumnByPath(sec: number, parentPara: number, pathJson: string, colIdx: number): { ok: boolean; rowCount: number; colCount: number } {
+    return this.tablePathCall('deleteTableColumnByPath', sec, parentPara, pathJson, colIdx);
+  }
+
+  mergeTableCellsByPath(sec: number, parentPara: number, pathJson: string, startRow: number, startCol: number, endRow: number, endCol: number): { ok: boolean; cellCount: number } {
+    return this.tablePathCall('mergeTableCellsByPath', sec, parentPara, pathJson, startRow, startCol, endRow, endCol);
+  }
+
+  splitTableCellIntoByPath(
+    sec: number, parentPara: number, pathJson: string, row: number, col: number,
+    nRows: number, mCols: number, equalRowHeight: boolean, mergeFirst: boolean,
+  ): { ok: boolean; cellCount: number } {
+    return this.tablePathCall('splitTableCellIntoByPath', sec, parentPara, pathJson, row, col, nRows, mCols, equalRowHeight, mergeFirst);
+  }
+
+  setCellPropertiesByPath(sec: number, parentPara: number, pathJson: string, cellIdx: number, props: Partial<CellProperties>): { ok: boolean } {
+    return this.tablePathCall('setCellPropertiesByPath', sec, parentPara, pathJson, cellIdx, JSON.stringify(props));
+  }
+
+  /** 경로 표의 표 속성(JSON 은 getTableProperties 와 같다). 표·셀 속성 창이 안쪽 표를 열 때 쓴다. */
+  getTablePropertiesByPath(sec: number, parentPara: number, pathJson: string): TableProperties {
+    return this.tablePathCall('getTablePropertiesByPath', sec, parentPara, pathJson);
+  }
+
+  setCellZonePropertiesByPath(
+    sec: number, parentPara: number, pathJson: string,
+    range: { startRow: number; startCol: number; endRow: number; endCol: number },
+    props: Partial<CellProperties>,
+  ): { ok: boolean } {
+    return this.tablePathCall('setCellZonePropertiesByPath', sec, parentPara, pathJson,
+      range.startRow, range.startCol, range.endRow, range.endCol, JSON.stringify(props));
+  }
+
+  setTablePropertiesByPath(sec: number, parentPara: number, pathJson: string, props: Partial<TableProperties>): { ok: boolean } {
+    return this.tablePathCall('setTablePropertiesByPath', sec, parentPara, pathJson, JSON.stringify(props));
+  }
+
+  deleteTableByPath(sec: number, parentPara: number, pathJson: string): { ok: boolean } {
+    return this.tablePathCall('deleteTableByPath', sec, parentPara, pathJson);
+  }
+
   moveTableOffset(sec: number, parentPara: number, controlIdx: number, deltaH: number, deltaV: number): { ok: boolean; ppi: number; ci: number } {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return JSON.parse(this.doc.moveTableOffset(sec, parentPara, controlIdx, deltaH, deltaV));
@@ -2552,6 +2631,24 @@ export class WasmBridge {
       sec, paraIdx, charOffset, cellPathJson, imageData,
       width, height, naturalWidthPx, naturalHeightPx, extension, description,
       offsetXHu, offsetYHu,
+    ));
+  }
+
+  /**
+   * [doogle] 머리말/꼬리말 문단에 그림을 넣는다(머리말 편집 중 그림 넣기). offset 은 종이 기준 HU.
+   * 반환 outerParaIdx/outerControlIdx/paraIdx/controlIdx 는 setHeaderFooterPictureProperties 의 주소다.
+   */
+  insertPictureInHeaderFooter(sec: number, isHeader: boolean, applyTo: number, hfParaIdx: number, charOffset: number,
+                              imageData: Uint8Array, width: number, height: number,
+                              naturalWidthPx: number, naturalHeightPx: number,
+                              extension: string, description: string = '',
+                              paperOffsetXHu?: number, paperOffsetYHu?: number,
+  ): { ok: boolean; outerParaIdx: number; outerControlIdx: number; paraIdx: number; controlIdx: number } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse((this.doc as any).insertPictureInHeaderFooter(
+      sec, isHeader, applyTo, hfParaIdx, charOffset, imageData,
+      width, height, naturalWidthPx, naturalHeightPx, extension, description,
+      paperOffsetXHu, paperOffsetYHu,
     ));
   }
 
@@ -3556,6 +3653,13 @@ export class WasmBridge {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     this.doc.discardSnapshot(id);
   }
+
+  /**
+   * [doogle] 실행 취소 기록 밖에서 이 문서의 스냅샷 저장소를 쓰는 몫(두글 에이전트의 문서 갈래 지점·undo 지점).
+   * 실행 취소 예산(`engine/history.ts` snapshotIdBudget)이 이만큼 덜 쓴다 — 안 그러면 둘이 합쳐 상한을 넘어
+   * 코어가 가장 오래된 스냅샷을 말없이 버리고, 그 실행 취소 항목(또는 "처음 상태" 지점)이 복원에 실패한다.
+   */
+  snapshotReserve = 0;
 
   /**
    * [#7002 후속] 코어의 undo 스냅샷 축출 상한. 예산의 유일한 출처다.

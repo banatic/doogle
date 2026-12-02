@@ -95,6 +95,10 @@ export class SymbolsDialog {
       e.stopPropagation();
     };
     document.addEventListener('keydown', this.captureHandler, true);
+    // [doogle] 창으로 초점을 옮긴다 — keydown 전파만 막고 초점이 편집 입력에 남아 있어, 창이 떠 있는 동안
+    // 친 글자가 입력 이벤트로 뒤의 문서에 들어갔다.
+    this.dialog.tabIndex = -1;
+    this.dialog.focus({ preventScroll: true });
 
     // 초기 블록 선택
     this.selectBlock(this.currentBlock);

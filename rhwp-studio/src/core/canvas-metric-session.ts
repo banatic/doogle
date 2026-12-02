@@ -14,8 +14,12 @@ export class CanvasMetricSession {
   private provider = new CanvasSupplementalMetricProvider();
   private epoch = 0;
   lastError: string | null = null;
+  /** [doogle] 마지막 전체 수집의 측정 요청 수(무효화 뒤에는 null). 0 이면 이 문서 글꼴들은 Canvas 측정이 필요 없다. */
+  lastRequestCount: number | null = null;
+  /** [doogle] 마지막 전체 수집에서 측정을 요청한 글자들(무효화 뒤에는 빈 집합) */
+  lastRequestClusters: ReadonlySet<string> = new Set();
 
-  invalidate(): void { this.epoch += 1; this.provider.dispose(); }
+  invalidate(): void { this.epoch += 1; this.lastRequestCount = null; this.lastRequestClusters = new Set(); this.provider.dispose(); }
 
   async prepare(
     doc: CanvasMetricDocument,
@@ -35,6 +39,8 @@ export class CanvasMetricSession {
       const batch = JSON.parse(doc.collectCanvasMetricRequests(generation.document, generation.fonts)) as {
         revision: number; requests: SupplementalMetricRequest[];
       };
+      this.lastRequestCount = batch.requests.length;
+      this.lastRequestClusters = new Set(batch.requests.map((r) => r.cluster));
       const result = await this.provider.prepare(generation, batch.requests, fontsReady, createContext);
       if (stale() || result.status === 'stale') return false;
       const replies = result.metrics.map(({ key, cluster, font, resolvedFont, measuredAdvancePx }) =>

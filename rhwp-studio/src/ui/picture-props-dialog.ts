@@ -314,7 +314,11 @@ export class PicturePropsDialog {
   }
 
   hide(): void {
+    const wasOpen = !!this.overlay?.isConnected;
     this.overlay?.remove();
+    // [doogle] 창을 닫으면(확인·취소·×·Esc) 키보드 초점을 편집기로 돌린다. 종전에는 초점이 사라진 창과 함께
+    // body 로 떨어져, 한컴과 달리 확인 직후 화살표(그림 옮기기)·Delete·되돌리기가 먹지 않았다.
+    if (wasOpen) this.services?.getInputHandler()?.focus();
   }
 
   // ════════════════════════════════════════════════════════

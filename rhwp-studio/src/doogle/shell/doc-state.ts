@@ -50,10 +50,11 @@ function baseName(path: string): string {
 }
 
 function formatOf(name: string, fallback?: string): DocFormat | null {
-  const f = (fallback ?? '').toLowerCase();
-  if (f === 'hwp' || f === 'hwpx' || f === 'hml' || f === 'pdf') return f;
+  // 저장 자리의 형식(이름의 확장자)이 먼저다 — HWP 원본을 HWPX 로 저장한 문서는 이제 HWPX 로 저장된다
   const m = /\.(hwpx|hwp|hml|pdf)$/i.exec(name);
-  return m ? (m[1].toLowerCase() as DocFormat) : null;
+  if (m) return m[1].toLowerCase() as DocFormat;
+  const f = (fallback ?? '').toLowerCase();
+  return f === 'hwp' || f === 'hwpx' || f === 'hml' || f === 'pdf' ? f : null;
 }
 
 function readPaths(): Record<string, string> {

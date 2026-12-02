@@ -498,6 +498,8 @@ export class DoogleSidebar {
   private docSwapAt = 0;
   /** 응답 중에 문서가 바뀌었다 — 응답이 끝나면 대화를 그 문서로 옮긴다 */
   private docChangeDeferred = false;
+  /** [doogle] 저장된 지점을 읽어 되돌아가는 중 — 끝날 때까지 새 요청을 막는다 */
+  private checkingOut = false;
   /** 저장된 기록을 다시 그리는 중 — 알림·검토 이동을 하지 않는다 */
   private replaying = false;
   private loadingThread = false;
@@ -857,7 +859,7 @@ export class DoogleSidebar {
       head: () => this.deps.history?.head() ?? null,
       dirty: () => this.deps.history?.dirty() ?? false,
       checkout: (id) => this.checkoutTo(id),
-      busy: () => this.busy,
+      busy: () => this.busy || this.checkingOut,
     });
     this.branchBtn = iconButton('dg-icon-btn', 'branch', '문서 갈래', () => this.toggleBranches(), 17);
     this.branchBtn.title = '문서 갈래 — 요청마다 남긴 지점으로 되돌아가기';
@@ -1996,6 +1998,10 @@ export class DoogleSidebar {
     const typed = (textOverride ?? this.input.value).trim();
     if ((!typed && files.length === 0 && cards.length === 0) || this.busy) return;
     if (textOverride === undefined && this.tray.busy) return;
+    if (this.checkingOut) {
+      this.addNotice('저장된 지점으로 되돌아가는 중입니다. 끝난 뒤 보내 주세요.', 'info');
+      return;
+    }
     if (files.length > 0 && this.tray.tooLarge) {
       this.addNotice('붙인 파일이 한 번에 보내기에는 너무 큽니다. 몇 개를 빼고 나눠서 보내 주세요.', 'error');
       return;
@@ -2743,16 +2749,34 @@ export class DoogleSidebar {
   /** 지점으로 되돌아간다 — 실행기가 스냅샷으로 복원한다(실행 취소 한 단계) */
   private checkoutTo(id: string): void {
     const history = this.deps.history;
-    if (!history || this.busy) return;
+    if (!history || this.busy || this.checkingOut) return;
     try {
       const target = history.nodes().find((n) => n.id === id);
-      const r = history.checkout(id);
-      if (!r.changed) return;
       const name = target?.kind === 'origin' ? '처음' : `지점 ${checkpointNumber(history.nodes(), id)}`;
-      this.addNotice(
-        `${name} 상태로 되돌아갔습니다.${r.savedManual ? ' 그 전에 직접 고친 내용은 "직접 고침" 지점으로 남겼습니다.' : ''} 실행 취소(Ctrl+Z)로 다시 돌아올 수 있습니다.`,
-        'info',
-      );
+      const done = (r: { changed: boolean; savedManual: boolean }) => {
+        if (!r.changed) return;
+        this.addNotice(
+          `${name} 상태로 되돌아갔습니다.${r.savedManual ? ' 그 전에 직접 고친 내용은 "직접 고침" 지점으로 남겼습니다.' : ''} 실행 취소(Ctrl+Z)로 다시 돌아올 수 있습니다.`,
+          'info',
+        );
+      };
+      const r = history.checkout(id);
+      if (r.pending) {
+        // [doogle] 메모리 스냅샷이 없는 지점(오래됐거나 새로고침 뒤)은 저장된 바이트를 읽은 뒤 되돌아간다.
+        // 전에는 이 결과를 버려, 누른 뒤 아무 알림이 없고 실패해도 콘솔에만 남았다. 읽는 동안은 새 요청을 막는다 —
+        // 응답 도중에 되돌아가면 에이전트가 쓰던 문서를 통째로 바꿔 버린다.
+        this.checkingOut = true;
+        this.renderComposer();
+        void r.pending.then((out) => {
+          this.checkingOut = false;
+          this.renderComposer();
+          if (out.error) this.addNotice(out.error, 'error');
+          else done({ changed: out.changed, savedManual: out.savedManual || r.savedManual });
+          this.renderTurnSummaries();
+        });
+        return;
+      }
+      done(r);
     } catch (error) {
       this.addNotice(error instanceof Error ? error.message : String(error), 'error');
     }

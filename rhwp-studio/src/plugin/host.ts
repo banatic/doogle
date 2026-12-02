@@ -26,6 +26,7 @@ import {
   type PluginErrorCode,
   type PluginHost,
   type PluginCaret,
+  type PluginCaretPosition,
   type PluginLedger,
   type PluginSelectionText,
   type PluginTextRange,
@@ -120,6 +121,7 @@ class PluginHostFacade implements PluginHost {
     let deferred = false;
     let ran = false;
     let unchanged = false; // [doogle] tx.noChange()
+    let caretMap: ((pos: PluginCaretPosition) => PluginCaretPosition | null) | null = null; // [doogle] tx.remapCaret()
     let result!: T;
 
     const tx: Tx = {
@@ -130,6 +132,7 @@ class PluginHostFacade implements PluginHost {
         this.deps.wasm.beginDeferredPagination();
       },
       noChange: () => { unchanged = true; },
+      remapCaret: (fn) => { caretMap = fn; },
     };
 
     this.ledger.activeTx += 1;
@@ -146,7 +149,19 @@ class PluginHostFacade implements PluginHost {
           // 조판은 커밋 직전에 한 번만 turn — 호출당 재조판을 없애는 자리다.
           if (deferred) this.deps.wasm.flushDeferredPagination();
           // [doogle] 무변경이면 null — SnapshotCommand 가 기록·갱신 없이 끝낸다([Task #2370] 경로).
-          return unchanged ? null : ih.getCursorPosition();
+          if (unchanged) return null;
+          const caret = ih.getCursorPosition();
+          // [doogle] 플러그인이 캐럿 자리를 고쳐 달라고 했으면(문단을 넣고 지운 편집) 그 자리로 — 실패하면 그대로
+          if (caretMap) {
+            try {
+              const mapped = caretMap({ ...(caret as unknown as PluginCaretPosition) });
+              if (mapped) {
+                const { cursorRect: _stale, ...rest } = mapped as PluginCaretPosition & { cursorRect?: unknown };
+                return rest as unknown as typeof caret;
+              }
+            } catch (error) { console.warn('[plugin] 캐럿 자리 고치기 실패', error); }
+          }
+          return caret;
         },
       });
     } finally {
@@ -266,7 +281,9 @@ class PluginHostFacade implements PluginHost {
       listCommands: () => base.listCommands(),
       getMenuModel: () => base.getMenuModel(),
       isEnabled: (id) => base.isEnabled(id),
-      execute: (id, params) => base.execute(id, params),
+      // [doogle] options(allowDialog)를 넘긴다 — 빠뜨리면 플러그인이 대화상자 커맨드를 부를 때 말없이
+      // 'needs-dialog' 로 거절된다(데스크탑의 Ctrl+O·시작 화면 "열기"가 아무 일도 하지 않았다).
+      execute: (id, params, options) => base.execute(id, params, options),
       getContext: () => base.getContext(),
       registerCommand: (def) => { base.registerCommand(def); ledger.commands.add(def.id); },
       unregisterCommand: (id) => { base.unregisterCommand(id); ledger.commands.delete(id); },

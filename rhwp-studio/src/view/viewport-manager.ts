@@ -12,6 +12,7 @@ import {
 } from './page-movement.ts';
 import type { ZoomFitMode } from './zoom-fit.ts';
 import { ZoomInputSettle, type ZoomInputSettleHost } from './zoom-input-settle.ts';
+import { visibleBandY } from './visible-band.ts'; // [doogle]
 
 const ZOOM_SETTLE_EPSILON = 0.001;
 const ZOOM_SMOOTHING_TIME_MS = 16;
@@ -183,10 +184,14 @@ export class ViewportManager {
     if (boundedDelta === 0) return;
 
     const rect = this.container?.getBoundingClientRect();
-    const anchor = rect && rect.width > 0 && rect.height > 0
+    // [doogle] 세로 기준은 보이는 띠 — 확대 기준점은 "scrollTop + 보이는 높이 × y" 로 문서 점에 대응된다
+    // (canvas-view). 유리 리본에서는 상자(리본 뒤까지)와 보이는 띠가 달라, 상자 높이로 나누면 마우스 아래 점이
+    // 리본 높이 비율만큼 어긋나 Ctrl+휠 확대 때 문서가 위아래로 미끄러졌다.
+    const band = this.container ? visibleBandY(this.container) : null;
+    const anchor = rect && rect.width > 0 && rect.height > 0 && band && band.height > 0
       ? normalizeZoomAnchor({
         x: (e.clientX - rect.left) / rect.width,
-        y: (e.clientY - rect.top) / rect.height,
+        y: (e.clientY - band.top) / band.height,
       })
       : CENTER_ZOOM_ANCHOR;
 

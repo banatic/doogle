@@ -19,6 +19,8 @@ import type {
 } from '../agent/types.ts';
 import { getDocHub, type DocHub, type DocSession } from '../workspace/doc-hub.ts';
 import { checkpointDocKey, defaultCheckpointStore } from '../agent/checkpoint-store.ts';
+import { AGENT_SNAPSHOT_RESERVE } from '../agent/checkpoints.ts';
+import { agentSnapshotReserve } from '../agent/engine-adapter.ts';
 import { getDocState } from '../shell/doc-state.ts';
 import { isDesk } from './desk-bridge.ts';
 
@@ -60,6 +62,26 @@ async function withDocumentSwap(host: PluginHost, runtime: DoogleAgentRuntime): 
       runtime.dispose();
     },
   };
+}
+
+/**
+ * 지점으로 되돌아가기 전에 머리말·꼬리말·각주 편집에서 나온다. 되돌아간 문서에는 그 머리말(방금 만든 것 등)이
+ * 없을 수 있는데, 편집 상태가 그대로 남으면 그 뒤 타자가 "머리말/꼬리말 편집 target 을 찾을 수 없습니다" 오류로
+ * 버려졌다. 문서를 통째로 바꾸는 일이라 본문으로 나오는 것이 맞다(한컴도 문서를 바꾸면 편집 상태를 닫는다).
+ */
+function leaveSeparateEditing(session: DocSession): void {
+  try {
+    const ih = (session.engine as unknown as { inputHandler?: Record<string, unknown> } | undefined)?.inputHandler as
+      { isInSeparateCaretSpace?: () => boolean; exitFootnoteModeForBodyNavigation?: () => void; cursor?: { isInFootnote?: () => boolean; isInHeaderFooter?: () => boolean } } | undefined;
+    if (!ih?.isInSeparateCaretSpace?.()) return;
+    if (ih.cursor?.isInFootnote?.()) ih.exitFootnoteModeForBodyNavigation?.();
+    if (ih.cursor?.isInHeaderFooter?.()) {
+      const automation = (window as unknown as { rhwpStudio?: { automation?: { execute: (id: string, args: unknown, opts: unknown) => unknown } } }).rhwpStudio?.automation;
+      automation?.execute('page:headerfooter-close', {}, {});
+    }
+  } catch (error) {
+    console.warn('[doogle] 되돌아가기 전에 머리말·각주 편집을 닫지 못했습니다', error);
+  }
 }
 
 /** 세션 하나에 묶인 실행기 의존성 — host 를 부르는 동안만 "지금 문서"를 그 세션으로 본다(hub.scoped). */
@@ -108,6 +130,17 @@ function createRoutedRuntime(
     if (!session || session.disposed) return null;
     const existing = runtimes.get(session.id);
     if (existing) return existing;
+    // 실행기는 이 문서의 스냅샷 저장소를 실행 취소 기록과 함께 쓴다 — 실제로 쥔 몫만큼 실행 취소 예산을 줄인다
+    // (안 그러면 에이전트 편집을 많이 한 뒤 Ctrl+Z 가 "스냅샷 없음" 으로 실패했다). 쥔 것이 없으면 0 —
+    // 에이전트를 쓰지 않은 문서의 실행 취소 깊이는 그대로다. 보통 AGENT_SNAPSHOT_RESERVE 안쪽이다(실행 취소를 지키려고 60 에서 자른다).
+    const bridge = session.wasm as unknown as { snapshotReserve?: number; borrowDocumentHandle?: () => unknown };
+    try {
+      Object.defineProperty(bridge, 'snapshotReserve', {
+        configurable: true,
+        enumerable: true,
+        get: () => Math.min(60, agentSnapshotReserve(session.disposed ? null : bridge.borrowDocumentHandle?.() ?? null)),
+      });
+    } catch { bridge.snapshotReserve = AGENT_SNAPSHOT_RESERVE; }
     const made = factory(scopedDeps(host, hub, session));
     if (made instanceof Promise) {
       console.error('[doogle] 문서별 실행기를 만들지 못했습니다(비동기 공장은 지원하지 않습니다)');
@@ -156,7 +189,9 @@ function createRoutedRuntime(
     offs.delete(session.id);
     try { runtimes.get(session.id)?.dispose(); } catch (error) { console.error('[doogle] 실행기 정리 실패', error); }
     runtimes.delete(session.id);
-    for (const [threadId, id] of threadSession) if (id === session.id) threadSession.delete(threadId);
+    // 묶음은 지우지 않는다 — 지우면 응답 도중 탭을 닫은 대화의 남은 도구 호출이 "묶이지 않은 대화"로
+    // 보여 지금 초점 문서(전혀 다른 문서)에 묶이고, 닫은 문서의 번호로 그 문서를 고쳤다. 닫힌 세션 id 에
+    // 묶어 두면 executeTool 이 NO_DOCUMENT 로 끝낸다. 다음 요청을 보내면 bindThread 가 새 문서로 다시 묶는다.
   });
   // 초점 문서가 바뀌면 화면의 검토 목록도 그 문서의 것으로 — 구독자에게 한 번 알린다
   const onFocus = () => {
@@ -210,6 +245,7 @@ function createRoutedRuntime(
     checkout: (id) => {
       const h = focusedHistory();
       if (!h) throw new Error('열린 문서가 없습니다');
+      if (hub.focused) leaveSeparateEditing(hub.focused);
       return h.checkout(id);
     },
     onChange: (cb) => {
@@ -284,7 +320,10 @@ function point(caret: PluginCaret): SelectionPoint {
 export function depsFromHost(host: PluginHost): DoogleAgentDeps {
   return {
     getDocument: () => (host.borrowDocument()?.handle as unknown as EngineDoc | undefined) ?? null,
-    transaction: (label, fn) => host.transaction(label, (tx) => fn(tx.doc() as unknown as EngineDoc, { noChange: () => tx.noChange() })),
+    transaction: (label, fn) => host.transaction(label, (tx) => fn(tx.doc() as unknown as EngineDoc, {
+      noChange: () => tx.noChange(),
+      ...(tx.remapCaret ? { remapCaret: (map: Parameters<NonNullable<typeof tx.remapCaret>>[0]) => tx.remapCaret?.(map) } : {}),
+    })),
     events: {
       on: (event, handler) => host.events.on(event, (payload) => handler(payload)),
     },

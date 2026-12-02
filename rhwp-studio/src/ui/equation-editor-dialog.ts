@@ -4,6 +4,7 @@ import type { EquationProperties, NoteControlRef } from '@/core/types';
 import type { CommandServices } from '@/command/types';
 import { appendSvgMarkup } from './dom-utils';
 import { enableDialogDrag } from './dialog-drag';
+import { explainCommandFailure } from './command-failure-notice';
 
 import { t as i18nText } from '../i18n/index.ts';
 /**
@@ -268,6 +269,9 @@ export class EquationEditorDialog {
   /** 대화상자 열기 */
   open(sec: number, para: number, ci: number, cellIdx?: number, cellParaIdx?: number, noteRef?: NoteControlRef): void {
     this.build();
+    this.applied = false; // [doogle]
+    this.afterClose = undefined; // [doogle] 지난 세션의 콜백이 남지 않게
+    this.commitNew = undefined;
     this.sec = sec;
     this.para = para;
     this.ci = ci;
@@ -315,8 +319,27 @@ export class EquationEditorDialog {
       this.previewTimer = null;
     }
     this.hideAutocomplete();
+    const wasOpen = !!this.overlay?.isConnected;
     this.overlay?.remove();
+    if (!wasOpen) return;
+    // [doogle] 닫은 뒤 초점을 편집기로 — 돌려주지 않으면 초점이 body 로 빠져 그 뒤 타자·단축키가 사라졌다.
+    // 새로 넣은 수식을 확인 없이 닫으면(취소·Esc·×) afterClose 가 그 넣기를 되돌린다(한컴: 취소하면 수식이 안 들어간다).
+    const applied = this.applied;
+    const after = this.afterClose;
+    this.applied = false;
+    this.afterClose = undefined;
+    after?.(applied);
+    this.services?.getInputHandler()?.focus();
   }
+
+  /** [doogle] 닫힐 때 한 번 부른다 — applied: 확인으로 닫혔는가. open 뒤에 건다. */
+  afterClose?: (applied: boolean) => void;
+  /**
+   * [doogle] 방금 넣은 새 수식의 확인. 걸려 있으면 확인이 '수식 고치기' 기록을 따로 남기지 않고 이 함수에
+   * 최종 값을 넘긴다 — 부른 쪽(insert:equation)이 넣기와 고치기를 되돌리기 한 번으로 묶는다. open 뒤에 건다.
+   */
+  commitNew?: (props: { script: string; fontSize: number; color: number }) => void;
+  private applied = false;
 
   /** 한 번만 DOM 구성 */
   private build(): void {
@@ -735,7 +758,16 @@ export class EquationEditorDialog {
     if (fontSizeHwpunit !== this.origProps.fontSize) updated.fontSize = fontSizeHwpunit;
     if (color !== this.origProps.color) updated.color = color;
 
-    if (Object.keys(updated).length > 0) {
+    const commitNew = this.commitNew;
+    this.commitNew = undefined;
+    if (commitNew) {
+      try {
+        commitNew({ script, fontSize: fontSizeHwpunit, color });
+      } catch (err) {
+        console.warn('[EquationEditor] 수식 넣기 실패:', err);
+        explainCommandFailure('수식 넣기', err);
+      }
+    } else if (Object.keys(updated).length > 0) {
       const applyProps = () => {
         if (this.noteRef) {
           this.wasm.setNoteEquationProperties(this.noteRef, updated);
@@ -767,9 +799,12 @@ export class EquationEditorDialog {
         }
       } catch (err) {
         console.warn('[EquationEditor] 수식 속성 설정 실패:', err);
+        // [doogle] 확인을 눌렀는데 조용히 그대로면 무반응으로 보인다 — 이유를 알린다
+        explainCommandFailure('수식 고치기', err);
       }
     }
 
+    this.applied = true;
     this.hide();
   }
 

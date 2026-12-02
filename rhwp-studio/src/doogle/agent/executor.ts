@@ -16,6 +16,7 @@ import { ENGINE_METHOD_SIGNATURES, checkEngineArgs, engineSignatureText } from '
 import { RevisionTracker, timeSeededRevision } from './revision.ts';
 import { PendingStaging } from './pending.ts';
 import { CheckpointTree } from './checkpoints.ts';
+import { remapCaretAfterEdit } from './caret.ts';
 import { renderPagePng, renderStackedRegions } from './render.ts';
 import {
   StructureReader, collectPageStarts, renderCompactStructure, structureParagraphLine,
@@ -434,11 +435,20 @@ export class DoogleToolExecutor {
 
   // ─── 쓰기 공통 ───────────────────────────────────────────
 
+  /**
+   * 직전 쓰기가 after 보고 때 모은 쪽 시작 — 그 뒤 문서가 그대로면(revision·문서·쪽 수 같음) 다음 쓰기의 기준으로 다시 쓴다.
+   * 쪽 시작 모으기는 쪽마다 getPageTextLayout 이라 긴 문서에서 비싸다(77쪽 ≈ 1.1초). 쓰기마다 전·후 두 번 돌아
+   * 에이전트 쓰기 하나가 화면을 2초 넘게 붙잡았다. 쓰기 보고(reflow, 참고용)에만 쓴다 — get_structure 는 늘 새로 모은다.
+   */
+  private pageStartsMemo: { revision: number; instance: number | undefined; pageCount: number; starts: ReturnType<typeof collectPageStarts> } | null = null;
+
   private captureBaseline(engine: Engine): WriteBaseline {
     const pageCount = engine.pageCount();
     const paragraphCounts: number[] = [];
     for (let s = 0; s < engine.sectionCount(); s++) paragraphCounts.push(engine.paragraphCount(s));
-    const pageStarts = pageCount <= PAGE_STARTS_FOR_REPORT_LIMIT ? collectPageStarts(engine, pageCount) : null;
+    const memo = this.pageStartsMemo;
+    const reuse = memo && memo.revision === this.revision && memo.instance === this.deps.documentInstance?.() && memo.pageCount === pageCount;
+    const pageStarts = pageCount <= PAGE_STARTS_FOR_REPORT_LIMIT ? (reuse ? memo.starts : collectPageStarts(engine, pageCount)) : null;
     return { pageCount, paragraphCounts, pageStarts };
   }
 
@@ -495,6 +505,9 @@ export class DoogleToolExecutor {
         try {
           const r = body(w);
           touches = w.touches;
+          // 사용자 캐럿을 이 쓰기가 민 문단 번호만큼 옮기고 지금 문서에서 유효하게 (caret.ts)
+          const touched = w.touches;
+          tx?.remapCaret?.((pos) => remapCaretAfterEdit(scoped, pos, touched));
           return r;
         } catch (error) {
           if (!tx || restorePoint === null || !(error instanceof DoogleToolError)) throw error;
@@ -641,6 +654,7 @@ export class DoogleToolExecutor {
     const reflow: string[] = [];
     if (baseline.pageStarts) {
       const afterStarts = pageCount <= PAGE_STARTS_FOR_REPORT_LIMIT ? collectPageStarts(engine, pageCount) : null;
+      this.pageStartsMemo = { revision: this.revision, instance: this.deps.documentInstance?.(), pageCount, starts: afterStarts };
       if (afterStarts) {
         const edits = new Map<number, SectionEdit>();
         for (const t of touches) {
@@ -1084,7 +1098,21 @@ export class DoogleToolExecutor {
     const target = mine[mine.length - 1];
     const revBefore = this.revision;
     try {
-      this.deps.transaction('doogle:undo', (doc) => { new Engine(doc).restoreSnapshot(target.snapshot); });
+      // 복원 실패(스냅샷 축출 등)는 transaction 안에서 던지지 않는다 — 명령 실패 복구를 타면 확인이 어긋날 때
+      // 문서 편집이 잠긴다. restoreSnapshot 은 실패하면 문서를 건드리지 않으므로 "무변경"으로 끝내고 밖에서 던진다.
+      let failure: unknown = null;
+      this.deps.transaction('doogle:undo', (doc, tx) => {
+        try {
+          const restored = new Engine(doc);
+          restored.restoreSnapshot(target.snapshot);
+          tx?.remapCaret?.((pos) => remapCaretAfterEdit(restored, pos, []));
+        } catch (error) {
+          if (!tx) throw error;
+          tx.noChange();
+          failure = error ?? new Error('restoreSnapshot failed');
+        }
+      });
+      if (failure !== null) throw failure;
     } catch (error) {
       throw new DoogleToolError('UNDO_FAILED', `Could not restore the state before those edits (${error instanceof Error ? error.message : String(error)}). Nothing was changed; tell the user to use Ctrl+Z.`);
     }
@@ -1151,6 +1179,10 @@ export class DoogleToolExecutor {
       range = { sectionIdx: reqInt(r, 'sectionIdx'), fromPara: reqInt(r, 'fromPara'), toPara: reqInt(r, 'toPara') };
       if (range.sectionIdx >= engine.sectionCount()) throw invalidArgs(`range.sectionIdx is out of range (0..${engine.sectionCount() - 1})`);
       if (range.toPara < range.fromPara) throw invalidArgs('range.toPara must be >= range.fromPara');
+      // 음수 번호는 엔진에서 u32 로 감겨 ENGINE_ERROR 가 된다 — 미리 거절한다
+      if (range.sectionIdx < 0 || range.fromPara < 0) throw invalidArgs('range.sectionIdx and range.fromPara must be >= 0');
+      const lastPara = engine.paragraphCount(range.sectionIdx) - 1;
+      if (range.fromPara > lastPara) throw invalidArgs(`range.fromPara ${range.fromPara} is past the last paragraph (s${range.sectionIdx} p0..p${lastPara})`);
     }
     const pageStarts = collectPageStarts(engine, pageCount);
     if (pages && !pageStarts) {
@@ -1567,6 +1599,16 @@ export class DoogleToolExecutor {
         .filter((o) => overlaps(o['x'] as number, o['y'] as number, o['w'] as number, o['h'] as number))
         .map((o) => ({
           type: o['type'], sectionIdx: o['secIdx'], paraIdx: o['paraIdx'], controlIdx: o['controlIdx'],
+          // 표 칸 안의 개체(그림·글상자·안쪽 표) — 엔진은 칸 안 주소(paraIdx=칸 문단, controlIdx=칸 문단의 컨트롤)와
+          // 품은 표(parentParaIdx·outerTableControlIdx·cellIdx)를 함께 준다. 전에는 칸 정보를 버려 본문 주소처럼 보였고,
+          // 그 주소로 edit_object 를 부르면 "그림이 아니다"로 실패하거나 본문의 다른 개체를 고칠 수 있었다.
+          ...(typeof o['parentParaIdx'] === 'number' && typeof o['outerTableControlIdx'] === 'number' && typeof o['cellIdx'] === 'number'
+            ? {
+              paraIdx: typeof o['cellParaIdx'] === 'number' ? o['cellParaIdx'] : o['paraIdx'],
+              cell: { paraIdx: o['parentParaIdx'], controlIdx: o['outerTableControlIdx'], cellIdx: o['cellIdx'] },
+              ...(Array.isArray(o['cellPath']) && (o['cellPath'] as unknown[]).length > 1 ? { cellPath: o['cellPath'] } : {}),
+            }
+            : {}),
           boxMm: { x: pxToMm(o['x'] as number), y: pxToMm(o['y'] as number), width: pxToMm(o['w'] as number), height: pxToMm(o['h'] as number) },
           ...(o['wrap'] ? { wrap: o['wrap'] } : {}), ...(o['zOrder'] !== undefined ? { zOrder: o['zOrder'] } : {}),
           ...(o['type'] === 'table' ? { rowCount: o['rowCount'], colCount: o['colCount'] } : {}),

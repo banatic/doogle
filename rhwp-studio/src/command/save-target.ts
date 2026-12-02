@@ -31,6 +31,14 @@ export function forgetConvertedHmlSaveHandle(handle: NamedSaveHandle | null): vo
   if (handle) convertedHmlSaveHandles.delete(handle);
 }
 
+// [doogle] HWP ↔ HWPX 로 바꿔 저장한 저장 자리. 그 뒤의 「저장」은 원본 형식이 아니라 그 자리의 형식으로 쓴다 —
+// 표시하지 않으면 HWP 원본을 HWPX 로 저장한 문서의 Ctrl+S 가 ".hwp 확장자를 가진 파일을 선택해야 합니다" 로 실패한다.
+const convertedHwpSaveHandles = new WeakSet<object>();
+
+export function markConvertedHwpSaveHandle(handle: NamedSaveHandle | null): void {
+  if (handle) convertedHwpSaveHandles.add(handle);
+}
+
 function saveFormatForFileName(fileName: string): SaveFormat | null {
   const normalized = fileName.trim().toLowerCase();
   if (normalized.endsWith('.hml')) return 'hml';
@@ -79,8 +87,11 @@ export function resolveSaveTarget(
     };
   }
 
+  const hasConvertedHwpTarget = (sourceFormat === 'hwp' || sourceFormat === 'hwpx')
+    && currentHandle != null
+    && convertedHwpSaveHandles.has(currentHandle);
   const convertedTarget = currentHandle?.name ?? fileName;
-  const convertedFormat = hasConvertedHmlTarget
+  const convertedFormat = hasConvertedHmlTarget || hasConvertedHwpTarget
     ? saveFormatForFileName(convertedTarget)
     : null;
   const format: SaveFormat = convertedFormat

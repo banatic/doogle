@@ -170,18 +170,44 @@ export function collectPageStarts(engine: Engine, pageCount: number): PageStart[
   if (pageCount > PAGE_START_SCAN_LIMIT || !engine.has('getPageTextLayout')) return null;
   const starts: PageStart[] = [];
   let prev: PageStart = { sec: 0, para: 0, continued: false };
+  // 머리말·꼬리말의 run 도 같은 목록에 먼저 온다 — 머리말 글은 paraIdx 가 u32::MAX(4294967295)이고,
+  // 머리말 안 표의 칸은 parentParaIdx 가 "머리말 안 문단 번호"라 본문 번호처럼 보인다. 그대로 쓰면 쪽 시작이
+  // 엉뚱한 문단(또는 없는 문단)이 되어 get_structure pages 읽기가 ENGINE_ERROR 로 실패했다.
+  // 머리말·꼬리말 띠 안의 run 과 본문에 없는 번호는 건너뛴다.
+  const paraCounts = new Map<number, number>();
+  const validPara = (sec: number, para: unknown): para is number => {
+    if (typeof para !== 'number' || !Number.isSafeInteger(para) || para < 0) return false;
+    let n = paraCounts.get(sec);
+    if (n === undefined) {
+      try { n = engine.paragraphCount(sec); } catch { n = 0; }
+      paraCounts.set(sec, n);
+    }
+    return para < n;
+  };
   for (let page = 0; page < pageCount; page++) {
     let start: PageStart | null = null;
     try {
+      let bodyTop = -Infinity;
+      let bodyBottom = Infinity;
+      try {
+        const info = engine.json<{ headerArea?: { y?: number; height?: number }; footerArea?: { y?: number } }>('getPageInfo', page);
+        const h = info?.headerArea;
+        if (h && typeof h.y === 'number' && typeof h.height === 'number') bodyTop = h.y + h.height - 0.5;
+        if (typeof info?.footerArea?.y === 'number') bodyBottom = info.footerArea.y;
+      } catch { /* 쪽 정보가 없으면 번호 검사만 한다 */ }
       const layout = engine.json<{ runs?: Array<Record<string, unknown>> }>('getPageTextLayout', page);
       for (const run of layout?.runs ?? []) {
         const sec = run['secIdx'];
         if (typeof sec !== 'number') continue;
+        const y = run['y'];
+        if (typeof y === 'number' && (y < bodyTop || y >= bodyBottom)) continue;
         if (typeof run['parentParaIdx'] === 'number') {
+          if (!validPara(sec, run['parentParaIdx'])) continue;
           start = { sec, para: run['parentParaIdx'] as number, continued: false };
           break;
         }
         if (typeof run['paraIdx'] === 'number') {
+          if (!validPara(sec, run['paraIdx'])) continue;
           start = { sec, para: run['paraIdx'] as number, continued: ((run['charStart'] as number) ?? 0) > 0 };
           break;
         }

@@ -16,6 +16,7 @@ import { showPdfSaveFormatDialog } from '@/ui/pdf-save-format-dialog';
 import {
   fileNameForFormat,
   markConvertedHmlSaveHandle,
+  markConvertedHwpSaveHandle,
   markConvertedPdfSaveHandle,
   requiresSaveFormatChoice,
   resolveSaveTarget,
@@ -134,7 +135,8 @@ function flushDeferredPaginationBeforeExplicitOutput(
 async function chooseSaveAsFormat(services: CommandServices): Promise<SaveFormat | null> {
   const sourceFormat = services.wasm.getSourceFormat();
   if (sourceFormat === 'pdf') return showPdfSaveFormatDialog();
-  if (sourceFormat !== 'hml') return sourceFormat === 'hwpx' ? 'hwpx' : 'hwp';
+  // [doogle] 바꿔 저장한 문서(HWP 원본을 HWPX 로 등)는 지금 저장 자리의 형식이 기본이다
+  if (sourceFormat !== 'hml') return resolveSaveTarget(sourceFormat, services.wasm.fileName, services.wasm.currentFileHandle).format;
   const context = getHmlSaveContext(services);
   return showHmlSaveFormatDialog(
     context.metadata,
@@ -242,6 +244,8 @@ function completeHandleSave(
   publishSaveProtection(services, passwordProtected, cipher, generation);
   if (sourceFormat === 'hml') markConvertedHmlSaveHandle(result.handle);
   if (sourceFormat === 'pdf') markConvertedPdfSaveHandle(result.handle);
+  // [doogle] HWP ↔ HWPX 로 바꿔 저장했으면 그 뒤의 「저장」이 새 자리의 형식으로 쓰게 표시한다
+  if ((sourceFormat === 'hwp' || sourceFormat === 'hwpx') && saveFormat !== sourceFormat) markConvertedHwpSaveHandle(result.handle);
   services.wasm.currentFileHandle = result.handle;
   services.wasm.fileName = result.fileName;
   void addRecentDoc({
@@ -327,6 +331,9 @@ async function promptSaveAsOptions(
 }
 
 async function saveAsFormat(services: CommandServices, format: SaveFormat): Promise<void> {
+  // [doogle] 문서 탭: 저장 도중 탭을 바꿔도 결과가 저장을 시작한 문서에 가게 묶고, 저장 중임을 알린다(닫기가 기다린다)
+  services = getDocHub()?.pinServices(services) ?? services;
+  const endSave = getDocHub()?.beginSave() ?? null;
   let password: string | null = null;
   let recoveryCipher: RecoveryCipher | null = null;
   const generation = services.wasm.documentGeneration;
@@ -393,6 +400,7 @@ async function saveAsFormat(services: CommandServices, format: SaveFormat): Prom
   } finally {
     if (services.wasm.recoveryCipher !== recoveryCipher) recoveryCipher?.dispose();
     password = '';
+    endSave?.();
   }
 }
 
@@ -405,6 +413,9 @@ function reportSaveError(scope: string, error: unknown): void {
 export type SaveCurrentDocumentResult = 'saved' | 'cancelled' | 'failed' | 'unsupported';
 
 export async function saveCurrentDocument(services: CommandServices): Promise<SaveCurrentDocumentResult> {
+  // [doogle] 문서 탭: 저장 도중 탭을 바꿔도 결과가 저장을 시작한 문서에 가게 묶고, 저장 중임을 알린다(닫기가 기다린다)
+  services = getDocHub()?.pinServices(services) ?? services;
+  const endSave = getDocHub()?.beginSave() ?? null;
   let password: string | null = null;
   let recoveryCipher: RecoveryCipher | null = null;
   const generation = services.wasm.documentGeneration;
@@ -479,6 +490,7 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
   } finally {
     if (services.wasm.recoveryCipher !== recoveryCipher) recoveryCipher?.dispose();
     password = '';
+    endSave?.();
   }
 }
 

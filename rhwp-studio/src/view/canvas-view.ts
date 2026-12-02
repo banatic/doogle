@@ -431,7 +431,7 @@ export class CanvasView {
   }
 
   private async refreshInvalidatedPageForMutation(payload: unknown): Promise<void> {
-    const selected = await this.selectMutationRevision();
+    const selected = await this.selectMutationRevision(this.canDeferCanvasMetricsFor(payload));
     if (!selected || !this.rendererSession.isCurrent(selected.selection)) return;
     if (selected.backendChanged) {
       this.refreshPages();
@@ -440,7 +440,38 @@ export class CanvasView {
     this.refreshInvalidatedPage(payload);
   }
 
-  private async selectMutationRevision(): Promise<{
+  /**
+   * [doogle] 글 편집 때 Canvas 측정 준비를 미루는 최적화의 스위치 — **꺼 둔다**.
+   * 켜면 큰 문서 타자 지연이 준다(헤드리스 110쪽 가운데 글자당 502ms → 80~120ms). 그런데 실제 데스크톱 창(77쪽
+   * 문서)에서 한글을 빠르게 치면 미루는 동안 캐럿이 글자 끝보다 약 5px 왼쪽에 있다가 멈춘 뒤 제자리로 튀었다
+   * (2회 중 2회, 2026-12-02 `e2e/file/desk-real-typing.mjs`) — "한글·ASCII 는 측정이 필요 없다"는 아래 가정이
+   * 캐럿 좌표에는 맞지 않는다. 지연 개선도 실제 창에서는 뚜렷하지 않았다(수정 전 217ms, 켠 뒤 118~249ms).
+   * 틀린 화면보다 느린 화면이 낫다. 근본 해결은 코어의 측정 요청 수집을 문단 단위로 좁히는 것이다.
+   */
+  private static readonly DEFER_CANVAS_METRICS_ON_TEXT_EDIT: boolean = false;
+
+  /**
+   * [doogle] 이 쪽 국소 글 편집에서 Canvas 측정 준비를 미뤄도 화면이 어긋나지 않는가.
+   * 넣은 글이 한글·한글 자모·출력 가능한 ASCII 뿐이거나 지우기이고, 넣은 글자 가운데 마지막 전체 수집에서
+   * 측정을 요청한 글자가 없을 때만 미룬다(그 밖의 한글·ASCII 는 이 문서 글꼴의 내장 폭으로 잰다). 기호·한자·가나·그리스
+   * 문자 등은 Canvas 측정이 필요할 수 있어 미루면 멈춘 뒤 줄이 뒤늦게 밀린다(실제 창 재현: `Ω` 뒤 4px) —
+   * 그때는 종전대로 바로 준비한다.
+   */
+  private canDeferCanvasMetricsFor(payload: unknown): boolean {
+    if (!CanvasView.DEFER_CANVAS_METRICS_ON_TEXT_EDIT) return false;
+    const p = payload as { reason?: string; insertedText?: unknown } | null;
+    if (!p || p.reason !== 'text-edit') return false;
+    if (this.wasm.canvasMetricLastRequestCount === null) return false;
+    if (p.insertedText === undefined) return true;
+    if (typeof p.insertedText !== 'string') return false;
+    if (!/^[ -~ᄀ-ᇿㄱ-ㆎ가-힣]*$/.test(p.insertedText)) return false;
+    // 이 문서에서 측정이 필요했던 글자(예: 어떤 글꼴의 괄호)를 넣으면 바로 준비한다
+    const measured = this.wasm.canvasMetricLastRequestClusters;
+    for (const ch of p.insertedText) if (measured.has(ch)) return false;
+    return true;
+  }
+
+  private async selectMutationRevision(deferCanvas2dMetrics = false): Promise<{
     selection: RendererSessionSelection;
     backendChanged: boolean;
   } | null> {
@@ -449,14 +480,26 @@ export class CanvasView {
     this.cancelAutoRendererReselection();
     this.rendererSelectionPending = true;
     const pinned = this.rendererSession.pinAutoMutationRevision();
-    if (!pinned) return this.selectNextDocumentRevision();
+    // [doogle] 편집마다 Canvas 글자 폭 측정 준비(prepareCanvasMetrics → 코어 collectCanvasMetricRequests)가
+    // 문서 전체를 훑어, 110쪽에서 글자 하나에 0.4~0.5초가 걸렸다(글자당 지연의 대부분). 이미 Canvas2D 로
+    // 그리고 있던 문서의 편집이면 준비를 미루고 지금 측정값으로 바로 그린다(prepareRendererRevision 의
+    // deferCanvas2dMetrics). 편집이 멈추면 quiet 재선택(AUTO_RENDERER_RESELECTION_DELAY_MS 뒤)이 준비를 마치고
+    // 다시 그린다 — 새 글자의 측정 폭은 그때 반영된다.
+    if (!pinned) {
+      const selected = await this.selectNextDocumentRevision(true, deferCanvas2dMetrics);
+      if (selected && this.canvasMetricsDeferred) this.scheduleAutoRendererReselection();
+      return selected;
+    }
 
     const epoch = ++this.rendererSelectionEpoch;
-    const selected = await this.prepareRendererRevision(epoch, () => Promise.resolve(pinned));
+    const selected = await this.prepareRendererRevision(epoch, () => Promise.resolve(pinned), deferCanvas2dMetrics);
     if (!selected) return null;
     this.scheduleAutoRendererReselection();
     return selected;
   }
+
+  /** [doogle] 편집 중 미룬 Canvas 측정 준비가 있다 — quiet 재선택이 준비한 뒤 다시 그린다 */
+  private canvasMetricsDeferred = false;
 
   private scheduleAutoRendererReselection(): void {
     this.cancelAutoRendererReselection();
@@ -464,7 +507,9 @@ export class CanvasView {
       this.autoRendererReselectionTimer = null;
       void this.selectNextDocumentRevision().then((selected) => {
         if (!selected || this.disposed || !this.rendererSession.isCurrent(selected.selection)) return;
-        if (selected.backendChanged) {
+        const deferred = this.canvasMetricsDeferred;
+        this.canvasMetricsDeferred = false;
+        if (selected.backendChanged || deferred) {
           this.refreshPages();
           this.eventBus.emit('document-layout-refreshed', { source: 'renderer-reselection' });
         }
@@ -478,7 +523,7 @@ export class CanvasView {
     this.autoRendererReselectionTimer = null;
   }
 
-  private async selectNextDocumentRevision(resetResources = true): Promise<{
+  private async selectNextDocumentRevision(resetResources = true, deferCanvas2dMetrics = false): Promise<{
     selection: RendererSessionSelection;
     backendChanged: boolean;
   } | null> {
@@ -490,13 +535,14 @@ export class CanvasView {
       await Promise.resolve();
       if (this.disposed || epoch !== this.rendererSelectionEpoch) return null;
       return this.rendererSession.resolve(this.wasm);
-    });
+    }, deferCanvas2dMetrics);
   }
 
   /** 성공·실패 모두 현재 revision만 준비 상태를 확정한다. */
   private async prepareRendererRevision(
     epoch: number,
     resolve: () => Promise<RendererSessionSelection | null>,
+    deferCanvas2dMetrics = false,
   ): Promise<{ selection: RendererSessionSelection; backendChanged: boolean } | null> {
     this.rendererSelectionPending = true;
     const current = () => !this.disposed && epoch === this.rendererSelectionEpoch;
@@ -506,8 +552,14 @@ export class CanvasView {
       selection = await resolve();
       if (!selection || !current() || !this.rendererSession.isCurrent(selection)) return null;
       const preparedSelection = selection;
-      metricsChanged = await this.wasm.prepareCanvasMetrics(selection.backend,
-        () => current() && this.rendererSession.isCurrent(preparedSelection));
+      // [doogle] 편집(selectMutationRevision)에서 Canvas2D → Canvas2D 그대로면 측정 준비를 미룬다
+      const defer = deferCanvas2dMetrics && selection.backend === 'canvas2d'
+        && this.pageRenderer.getBackend() === 'canvas2d';
+      if (defer) this.canvasMetricsDeferred = true;
+      metricsChanged = defer
+        ? false
+        : await this.wasm.prepareCanvasMetrics(selection.backend,
+          () => current() && this.rendererSession.isCurrent(preparedSelection));
       if (!current() || !this.rendererSession.isCurrent(selection)) return null;
     } catch (error) {
       if (!current()) return null;

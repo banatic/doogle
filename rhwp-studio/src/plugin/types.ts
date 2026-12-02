@@ -102,6 +102,26 @@ export interface Tx {
    * 예상된 실패(대상 없음·검증 실패)를 조용한 무변경으로 끝내는 자리다.
    */
   noChange(): void;
+  /**
+   * [doogle] 이 트랜잭션 뒤 사용자 캐럿이 갈 자리를 고친다. 플러그인이 캐럿 앞에서 문단을 넣거나 지우면
+   * 캐럿의 문단 번호(표 칸이면 표를 둔 본문 문단 번호)가 엉뚱한 곳을 가리킨다 — 그대로 두면 다음 타자가
+   * 사라지고 그 뒤 실행 취소가 실패해 편집이 잠겼다. fn 은 지금 캐럿을 받아 새 자리(또는 null = 그대로)를 준다.
+   */
+  remapCaret?(fn: (pos: PluginCaretPosition) => PluginCaretPosition | null): void;
+}
+
+/** [doogle] remapCaret 이 다루는 캐럿 자리 — studio DocumentPosition 과 같은 모양(필요한 필드만) */
+export interface PluginCaretPosition {
+  sectionIndex: number;
+  paragraphIndex: number;
+  charOffset: number;
+  parentParaIndex?: number;
+  controlIndex?: number;
+  cellIndex?: number;
+  cellParaIndex?: number;
+  cellPath?: Array<{ controlIndex: number; cellIndex: number; cellParaIndex: number }>;
+  isTextBox?: boolean;
+  [key: string]: unknown;
 }
 
 /**

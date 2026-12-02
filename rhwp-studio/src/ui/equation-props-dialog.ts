@@ -1,5 +1,6 @@
 import type { WasmBridge } from '@/core/wasm-bridge';
 import type { EventBus } from '@/core/event-bus';
+import { explainCommandFailure } from './command-failure-notice';
 import type { EquationProperties, NoteControlRef } from '@/core/types';
 import type { CommandServices } from '@/command/types';
 import { EquationEditorDialog } from './equation-editor-dialog';
@@ -379,6 +380,7 @@ export class EquationPropertiesDialog {
         }
       } catch (err) {
         console.warn('[EquationProperties] 수식 속성 설정 실패:', err);
+        explainCommandFailure('수식 속성', err); // [doogle] 무반응 대신 이유 알림
       }
     }
     this.hide();

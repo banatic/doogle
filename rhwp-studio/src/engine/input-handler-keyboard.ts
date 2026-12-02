@@ -1,4 +1,5 @@
 import { isBodyControl } from './picture-hit-policy';
+import { imageBytesForDocument } from '@/core/image-for-document';
 /** input-handler keyboard methods — extracted from InputHandler class */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -17,13 +18,17 @@ import {
   type NavigationAction,
   type NavigationKeyInput,
 } from './navigation-keymap';
-import type { DocumentPosition, CursorRect, CellBbox, CellPathLike } from '@/core/types';
+import type { DocumentPosition, CursorRect, CellPathLike } from '@/core/types';
 import type { WasmBridge } from '@/core/wasm-bridge';
 import { tableObjectClipboardTarget } from './table-object-clipboard-target';
 import { inlineOfficeClipboardImages, liftImagesToBlockLevel, needsRtfImageInlining } from './office-clipboard-images';
 import { sanitizeOfficeHtmlForCore } from './office-html-sanitize';
 import { scrollByPageStep, type PageScrollDirection } from '@/view/page-scroll';
 import { emitHeaderFooterModeChanged } from './header-footer-mode';
+// [doogle] 마지막 칸 Tab 줄 추가 — 안쪽 표는 경로 API
+import { cellStartPosition, tableOps, tableTargetFromPos, type TableTarget } from './table-target';
+// [doogle] F5 칸 블록 복사·잘라내기·붙여 넣기
+import { copyCellBlock, currentCellBlockClip, pasteCellBlock, type CellBlockClip } from './cell-block-clipboard';
 
 const RHWP_CLIPBOARD_MARKER_RE = /<!--\s*rhwp-studio-clipboard:([A-Za-z0-9._:-]+)\s*-->/;
 const PAGINATION_BOUNDARY_KEYS = new Set([
@@ -59,6 +64,11 @@ const CELL_BLOCK_GLOBAL_COMMANDS = new Set([
   'edit:undo',
   'edit:redo',
   'edit:delete',
+  // [doogle] 글자 서식 단축키도 블록을 놓지 않고 블록 전체에 적용한다(toggleFormat 이 셀 블록을 안다).
+  // 예전에는 "그 외 키"로 떨어져 블록이 먼저 풀리고, Ctrl+B 가 빈 캐럿 자리에만 걸려 아무 일도 없었다.
+  'format:bold',
+  'format:italic',
+  'format:underline',
 ]);
 
 function dispatchCellBlockGlobalShortcut(this: any, e: KeyboardEvent): boolean {
@@ -192,58 +202,50 @@ function isNestedCellPosition(pos: DocumentPosition): boolean {
   return pos.parentParaIndex !== undefined && (pos.cellPath?.length ?? 0) > 1;
 }
 
-function uniqueCellsInReadingOrder(bboxes: CellBbox[]): CellBbox[] {
-  const seen = new Set<number>();
-  const unique: CellBbox[] = [];
-  for (const bbox of bboxes) {
-    if (seen.has(bbox.cellIdx)) continue;
-    seen.add(bbox.cellIdx);
-    unique.push(bbox);
+// [doogle] 마지막 칸 Tab 줄 추가.
+// - 칸 읽기 순서를 getTableCellBboxes(표 조판·쪽 배치를 다시 계산)로 구하면 큰 칸·중첩 표가 든 표에서
+//   한 번에 1~2초씩, 줄 추가 전후 두 번이라 Tab 한 번이 4~5초 멈췄다(issue1949 견본). 순서는 줄·칸 정보만으로 정해진다.
+// - 안쪽 표(경로 깊이 2+)는 예전에 막혀 있어 마지막 칸 Tab 이 표 밖으로 나갔다 — 경로 API 로 그 표에 줄을 넣는다.
+function tableCellsInReadingOrder(wasm: WasmBridge, target: TableTarget): Array<{ cellIdx: number; row: number; col: number; rowSpan: number }> {
+  const { cellCount } = tableOps.dims(wasm, target);
+  const cells: Array<{ cellIdx: number; row: number; col: number; rowSpan: number }> = [];
+  for (let cellIdx = 0; cellIdx < cellCount; cellIdx++) {
+    const info = target.path
+      ? wasm.getCellInfoByPath(target.sec, target.ppi, JSON.stringify(withTargetCell(target.path, cellIdx)))
+      : wasm.getCellInfo(target.sec, target.ppi, target.ci, cellIdx);
+    cells.push({ cellIdx, row: info.row, col: info.col, rowSpan: info.rowSpan });
   }
-  unique.sort((a, b) => a.row !== b.row ? a.row - b.row : a.col - b.col);
-  return unique;
+  cells.sort((a, b) => a.row !== b.row ? a.row - b.row : a.col - b.col);
+  return cells;
 }
 
-function tableCellStartPosition(pos: DocumentPosition, cellIndex: number): DocumentPosition {
-  return {
-    sectionIndex: pos.sectionIndex,
-    paragraphIndex: 0,
-    charOffset: 0,
-    parentParaIndex: pos.parentParaIndex,
-    controlIndex: pos.controlIndex,
-    cellIndex,
-    cellParaIndex: 0,
-  };
+function withTargetCell(path: NonNullable<TableTarget['path']>, cellIndex: number) {
+  const last = path[path.length - 1];
+  return [...path.slice(0, -1), { ...last, cellIndex, cellParaIndex: 0 }];
 }
 
 function insertRowAfterLastTableCellByTab(this: any): boolean {
   const pos = this.cursor.getPosition() as DocumentPosition;
-  const sec = pos.sectionIndex;
-  const ppi = pos.parentParaIndex;
-  const ci = pos.controlIndex;
-  const currentCellIdx = pos.cellIndex;
-  if (ppi === undefined || ci === undefined || currentCellIdx === undefined) return false;
-  if (isNestedCellPosition(pos)) return false;
+  if (pos.parentParaIndex === undefined || pos.controlIndex === undefined || pos.cellIndex === undefined) return false;
+  const target = tableTargetFromPos(pos);
+  if (!target) return false;
+  const currentCellIdx = target.path ? target.path[target.path.length - 1].cellIndex : pos.cellIndex;
 
   try {
-    const order = uniqueCellsInReadingOrder(this.wasm.getTableCellBboxes(sec, ppi, ci));
+    const order = tableCellsInReadingOrder(this.wasm, target);
     if (order.length === 0 || order[order.length - 1].cellIdx !== currentCellIdx) {
       return false;
     }
 
-    const info = this.wasm.getCellInfo(sec, ppi, ci, currentCellIdx);
+    const info = order[order.length - 1];
     const insertAfterRow = info.row + Math.max(1, info.rowSpan || 1) - 1;
     this.executeOperation({
       kind: 'snapshot',
       operationType: 'insertTableRow',
       operation: (wasm: WasmBridge) => {
-        wasm.insertTableRow(sec, ppi, ci, insertAfterRow, true);
-        const nextOrder = uniqueCellsInReadingOrder(wasm.getTableCellBboxes(sec, ppi, ci));
-        const insertedRow = insertAfterRow + 1;
-        const nextCell = nextOrder.find(cell => cell.row === insertedRow)
-          ?? nextOrder.find(cell => cell.row > insertAfterRow)
-          ?? nextOrder[nextOrder.length - 1];
-        return tableCellStartPosition(pos, nextCell?.cellIdx ?? currentCellIdx);
+        tableOps.insertRow(wasm, target, insertAfterRow, true);
+        // 새 줄의 첫 칸(왼쪽)으로 — 없으면 마지막 칸
+        return cellStartPosition(wasm, target, pos, insertAfterRow + 1, 0) ?? pos;
       },
     });
     return true;
@@ -427,24 +429,39 @@ function positionAfterPasteResult(pos: DocumentPosition, parsed: any): DocumentP
 }
 
 function pastePlainText(this: any, text: string, hasSelection: boolean): void {
-  if (hasSelection) {
-    this.deleteSelection({ deferRecord: true });
-  }
-  if (!text) return;
-
-  const lines = text.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i]) {
-      this.executeOperation({ kind: 'command', command: new InsertTextCommand(this.cursor.getPosition(), lines[i]) });
-    }
-    if (i < lines.length - 1) {
-      const position = this.cursor.getPosition();
-      const command = this.cursor.isInCell()
-        ? new SplitParagraphInCellCommand(position)
-        : new SplitParagraphCommand(position);
-      this.executeOperation({ kind: 'command', command });
-    }
-  }
+  if (!text && !hasSelection) return;
+  // [doogle] 붙여 넣기 하나를 되돌리기 한 번으로 묶는다(스냅샷 하나).
+  // 종전에는 선택을 deferRecord(기록 없이) 지운 뒤 줄마다 따로 명령을 기록했다. deferRecord 는
+  // "호출자의 스냅샷이 덮는다"는 전제인데 이 경로에는 스냅샷이 없어, 선택 위 붙여 넣기에서 지운
+  // 글이 되돌리기 기록에 아예 남지 않았다(Ctrl+Z 로 되살릴 수 없고, 앞 기록의 좌표도 어긋난다).
+  // 여러 줄은 줄·문단 나누기마다 기록이 따로 생겨 Ctrl+Z 한 번에 마지막 줄만 사라졌다.
+  const lines = text ? text.split(/\r?\n/) : [];
+  this.executeOperation({
+    kind: 'snapshot',
+    operationType: 'pastePlainText',
+    operation: (wasm: WasmBridge) => {
+      if (hasSelection) this.deleteSelection({ deferRecord: true });
+      const inCell = this.cursor.isInCell();
+      let pos = this.cursor.getPosition();
+      let paginationPending = false;
+      // 줄마다 넣고 나눌 때마다 문서 전체를 다시 조판하면 2000줄에 2분 넘게 화면이 멈췄다 — 한 묶음으로 조판한다.
+      wasm.runInBatch(() => {
+        for (let i = 0; i < lines.length; i++) {
+          if (lines[i]) {
+            const insert = new InsertTextCommand(pos, lines[i]);
+            pos = insert.execute(wasm);
+            // 지연 조판 삽입(셀·쪽 국소 갱신)은 스냅샷 경로에서 소비되지 않으므로 끝에 한 번 마저 조판한다.
+            if (insert.consumeTextMutationEffects().documentPaginationPending) paginationPending = true;
+          }
+          if (i < lines.length - 1) {
+            pos = (inCell ? new SplitParagraphInCellCommand(pos) : new SplitParagraphCommand(pos)).execute(wasm);
+          }
+        }
+      });
+      if (paginationPending) wasm.flushDeferredPagination();
+      return pos;
+    },
+  });
 }
 
 export function prepareRhwpInternalClipboardHtml(self: any, html: string, text = ''): string {
@@ -1340,7 +1357,9 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
       const dr = e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0;
       const dc = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0;
       const phase = this.cursor.getCellSelectionPhase();
-      if (phase === 2) {
+      // [doogle] F5 한 번(phase 1)에서도 Shift+방향키는 범위를 넓힌다 — 한컴과 같다.
+      // 예전에는 Shift 를 무시하고 한 칸 선택을 옮겨, F5 → Shift+→ 로 두 칸을 고를 수 없었다.
+      if (phase === 2 || (phase === 1 && e.shiftKey)) {
         // phase 2: 범위 확장 (anchor 고정, focus만 이동)
         this.cursor.expandCellSelection(dr, dc);
       } else if (phase === 3) {
@@ -1371,6 +1390,11 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
     }
     // 수정자 키(Shift/Ctrl/Alt/Meta)만 누른 경우 무시
     if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta') {
+      return;
+    }
+    // [doogle] Ctrl+C/X 는 블록을 놓지 않고 브라우저 copy/cut 이벤트로 넘긴다 — onCopy/onCut 이
+    // 칸 블록을 복사한다(cell-block-clipboard.ts). 예전에는 여기서 블록이 먼저 풀려 아무것도 복사되지 않았다.
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.code === 'KeyC' || e.code === 'KeyX')) {
       return;
     }
     // 그 외 키 → 셀 선택 모드 종료 후 기존 처리로 넘김
@@ -1590,6 +1614,10 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
         return;
       }
       if (this.cursor.isInCell() && !this.cursor.isInTextBox()) {
+        // [doogle] 칸을 옮기기 전에 선택 기준점을 놓는다 — 마우스로 칸을 누르면 기준점이 그 자리에 남아,
+        // Tab 으로 옆 칸에 간 뒤 글자를 치면 칸을 걸친 "선택 지우기"가 되어 예외(유효하지 않은 셀 선택 범위)로
+        // 타자가 버려졌다(무작위 조작 시험 시드 11).
+        this.cursor.clearSelection();
         if (e.shiftKey) {
           this.cursor.moveToCellPrev();
         } else if (insertRowAfterLastTableCellByTab.call(this)) {
@@ -1838,8 +1866,56 @@ function copyHeaderFooterSelection(this: any, e: ClipboardEvent): boolean {
   }
 }
 
+/** [doogle] F5 칸 블록을 복사한다(글자만). 성공하면 true. */
+function copyCellBlockToClipboard(this: any, e: ClipboardEvent): boolean {
+  e.preventDefault();
+  const ctx = this.cursor.getCellTableContext();
+  const range = this.cursor.getSelectedCellRange();
+  if (!ctx || !range || !e.clipboardData) return false;
+  try {
+    const { text, html } = copyCellBlock(this.wasm, ctx, range, '');
+    const marked = prepareRhwpInternalClipboardHtml(this, html, text);
+    const clip = currentCellBlockClip();
+    if (clip) clip.token = this.rhwpClipboardToken;
+    e.clipboardData.setData('text/plain', text);
+    e.clipboardData.setData('text/html', marked);
+    return true;
+  } catch (err) {
+    console.warn('[InputHandler] 칸 블록 복사 실패:', err);
+    return false;
+  }
+}
+
+/** [doogle] 칸 블록 복사본을 캐럿 칸(칸 블록이면 그 왼쪽 위)부터 덮어쓴다. */
+function pasteCellBlockAtCursor(this: any, clip: CellBlockClip): void {
+  const pos = this.cursor.getPosition() as DocumentPosition;
+  const range = this.cursor.isInCellSelectionMode() ? this.cursor.getSelectedCellRange() : null;
+  const ctx = this.cursor.getCellTableContext() ?? (pos.parentParaIndex !== undefined && pos.controlIndex !== undefined
+    ? { sec: pos.sectionIndex, ppi: pos.parentParaIndex, ci: pos.controlIndex, cellPath: pos.cellPath }
+    : null);
+  if (!ctx) return;
+  const lastPath = pos.cellPath?.[pos.cellPath.length - 1];
+  const info = range
+    ? { row: range.startRow, col: range.startCol }
+    : (pos.cellPath && pos.cellPath.length > 0
+      ? this.wasm.getCellInfoByPath(ctx.sec, ctx.ppi, JSON.stringify(pos.cellPath))
+      : this.wasm.getCellInfo(ctx.sec, ctx.ppi, ctx.ci, lastPath?.cellIndex ?? pos.cellIndex!));
+  if (range) {
+    this.cursor.exitCellSelectionMode();
+    this.cellSelectionRenderer?.clear();
+  }
+  this.executeOperation({
+    kind: 'snapshot',
+    operationType: 'pasteCellBlock',
+    operation: (wasm: WasmBridge) => pasteCellBlock(wasm, ctx, clip, info.row, info.col, this.cursor.getPosition()),
+  });
+}
+
 export function onCopy(this: any, e: ClipboardEvent): boolean {
   if (!this.active) return false;
+
+  // [doogle] F5 칸 블록 → 칸 글자를 내부 버퍼·시스템 클립보드(탭으로 나눈 글)에 담는다.
+  if (this.cursor.isInCellSelectionMode()) return copyCellBlockToClipboard.call(this, e);
 
   if (this.cursor.isInHeaderFooter() && this.getNonEmptyHeaderFooterSelection()) {
     return copyHeaderFooterSelection.call(this, e);
@@ -1959,6 +2035,15 @@ export function onCut(this: any, e: ClipboardEvent): void {
     return;
   }
 
+  // [doogle] F5 칸 블록 잘라내기 — 복사한 뒤 블록 칸 내용을 지운다(블록은 남는다, Delete 와 같다).
+  if (this.cursor.isInCellSelectionMode()) {
+    if (copyCellBlockToClipboard.call(this, e) && !this.cursor.isProtectedCellSelectionMode()) {
+      this.clearSelectedCellBlock();
+      this.updateCellSelection();
+    }
+    return;
+  }
+
   // 개체 선택 모드 → 개체 잘라내기 (복사 후 삭제)
   if (this.cursor.isInPictureObjectSelection()) {
     const ref = this.cursor.getSelectedPictureRef();
@@ -2019,7 +2104,15 @@ export function onPaste(this: any, e: ClipboardEvent): void {
     }
     return;
   }
-  const hasCurrentInternalMarker = hasCurrentRhwpClipboardMarker(this, html);
+  // [doogle] 칸 블록 복사본: 표 칸 안이면 캐럿 칸부터 칸 단위로 덮어쓴다. 칸 밖이면 엔진 내부 클립보드
+  // (예전 복사본)가 아니라 클립보드 HTML(표)로 붙인다 — 같은 표시(token)를 쓰므로 내부 경로를 막는다.
+  const cellClip = currentCellBlockClip();
+  const cellClipMatches = !!cellClip && !!cellClip.token && html.includes(`rhwp-studio-clipboard:${cellClip.token}`);
+  if (cellClipMatches && this.cursor.isInCell() && !this.cursor.isInTextBox()) {
+    pasteCellBlockAtCursor.call(this, cellClip!);
+    return;
+  }
+  const hasCurrentInternalMarker = !cellClipMatches && hasCurrentRhwpClipboardMarker(this, html);
   const internalClipboardText = this.wasm.getClipboardText?.() || '';
   const hasMatchingInternalControlText =
     this.wasm.clipboardHasControl?.() === true &&
@@ -2225,8 +2318,9 @@ function pasteExternalHtml(this: any, html: string, text: string, hasSelection: 
 /** 클립보드의 이미지 파일을 커서 위치에 삽입한다. */
 async function pasteImageFile(this: any, file: File, hasSelection: boolean): Promise<void> {
   try {
-    const data = new Uint8Array(await file.arrayBuffer());
-    const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+    // [doogle] WebP 는 PNG 로 바꿔 담는다(core/image-for-document.ts)
+    const { data, ext } = await imageBytesForDocument(file, new Uint8Array(await file.arrayBuffer()),
+      (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg'));
 
     // 이미지 크기 측정
     const img = new Image();
@@ -2251,6 +2345,13 @@ async function pasteImageFile(this: any, file: File, hasSelection: boolean): Pro
         const ratio = colWidth / wHwp;
         wHwp = Math.round(colWidth);
         hHwp = Math.round(hHwp * ratio);
+      }
+      // [doogle] 본문 높이도 넘지 않게 비례 축소(파일 끌어 놓기·리본 넣기와 같은 기준) — 세로로 긴 그림이 쪽 밖으로 넘쳤다.
+      const bodyHeight = pageDef.height - pageDef.marginTop - pageDef.marginBottom;
+      if (bodyHeight > 0 && hHwp > bodyHeight) {
+        const ratio = bodyHeight / hHwp;
+        hHwp = Math.round(bodyHeight);
+        wHwp = Math.max(1, Math.round(wHwp * ratio));
       }
     } catch { /* 페이지 정보 없으면 그대로 */ }
 

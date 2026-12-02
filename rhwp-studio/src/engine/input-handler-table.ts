@@ -3,7 +3,7 @@ import { isBodyControl } from './picture-hit-policy';
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import { MoveTableCommand, MovePictureCommand, MoveShapeCommand } from './command';
-import { getObjectProperties, setObjectProperties } from './input-handler-picture';
+import { getObjectProperties, offsetDeltaForAlign, setObjectProperties } from './input-handler-picture';
 import type { CellBbox } from '@/core/types';
 import type { WasmBridge } from '@/core/wasm-bridge';
 import type { TableRef } from './table-bbox-cache';
@@ -544,7 +544,10 @@ export function finishImagePlacement(this: any, e: MouseEvent): void {
   this.hideImagePlacementOverlay();
 
   // 클릭 위치에서 hitTest → 삽입할 문단 결정
-  const hit = this.hitTestFromEvent(e);
+  // [doogle] 머리말/꼬리말 편집 중에는 본문 hitTest 가 없어도 머리말 캐럿 자리에 넣는다(아래 분기).
+  const hit = this.hitTestFromEvent(e) ?? (this.cursor.isInHeaderFooter()
+    ? { sectionIndex: this.cursor.hfSectionIdx, paragraphIndex: 0, charOffset: 0 }
+    : null);
   if (!hit) {
     this.imagePlacementDrag = null;
     this.container.style.cursor = 'crosshair';
@@ -644,10 +647,53 @@ export function finishImagePlacement(this: any, e: MouseEvent): void {
       wHwp = Math.round(colWidth);
       hHwp = Math.round(hHwp * ratio);
     }
+    // [doogle] 본문 높이도 넘지 않게 비례 축소한다(파일 끌어 놓기 fitDroppedImageSizeRaw 와 같은 기준).
+    // 종전에는 폭만 줄여 세로로 긴 그림(예: 400×4000)이 쪽 높이의 몇 배로 들어가 쪽 밖으로 넘쳤다.
+    const bodyHeight = pageDef.height - pageDef.marginTop - pageDef.marginBottom;
+    if (bodyHeight > 0 && hHwp > bodyHeight) {
+      const ratio = bodyHeight / hHwp;
+      hHwp = Math.round(bodyHeight);
+      wHwp = Math.max(1, Math.round(wHwp * ratio));
+    }
   } catch { /* 페이지 정보 없으면 그대로 */ }
 
   // 개체 설명문 생성 (한컴 기본 패턴)
   const desc = `그림입니다.\r\n원본 그림의 이름: ${imgData.fileName}\r\n원본 그림의 크기: 가로 ${imgData.naturalWidth}pixel, 세로 ${imgData.naturalHeight}pixel`;
+
+  // [doogle] 머리말/꼬리말 편집 중이면 그 머리말/꼬리말 문단(캐럿 자리)에 넣는다. 종전에는 본문 문단에 들어갔다.
+  if (this.cursor.isInHeaderFooter()) {
+    const isHeader = this.cursor.headerFooterMode === 'header';
+    const context = {
+      mode: 'headerFooter' as const,
+      sectionIdx: this.cursor.hfSectionIdx,
+      isHeader,
+      applyTo: this.cursor.hfApplyTo,
+      paraIdx: this.cursor.hfParaIdx,
+      charOffset: this.cursor.hfCharOffset,
+      previewPage: this.cursor.hfPreviewPage,
+    };
+    try {
+      this.executeOperation({
+        kind: 'snapshot', operationType: 'insertPictureInHeaderFooter', editContext: context, editContextAfter: context,
+        operation: (wasm: WasmBridge) => {
+          wasm.insertPictureInHeaderFooter(
+            context.sectionIdx, isHeader, context.applyTo, context.paraIdx, context.charOffset,
+            imgData.data, wHwp, hHwp, imgData.naturalWidth, imgData.naturalHeight, imgData.ext, desc,
+            paperOffsetXHu, paperOffsetYHu,
+          );
+          return this.cursor.getPosition();
+        },
+      });
+    } catch (err) {
+      console.warn('[InputHandler] 머리말/꼬리말 그림 삽입 실패:', err);
+      showToast({ message: `그림 삽입에 실패했습니다.\n${err instanceof Error ? err.message : String(err)}`, durationMs: 6000 });
+    }
+    this.imagePlacementMode = false;
+    this.imagePlacementData = null;
+    this.imagePlacementDrag = null;
+    this.container.style.cursor = '';
+    return;
+  }
 
   // WASM 호출 — 스냅샷으로 기록 (Undo 지원, pasteImage 경로와 동일 패턴)
   try {
@@ -701,6 +747,24 @@ export function moveSelectedTable(this: any, key: 'ArrowUp' | 'ArrowDown' | 'Arr
     case 'ArrowDown':  deltaV = step;  break;
   }
 
+  // [doogle] 잇단 화살표(키 반복)는 한 프레임에 모아 한 번 적용한다 — 표 위치를 바꿀 때마다 엔진이 구역 전체를
+  // 다시 쪽 나눠 42쪽 문서에서 한 번에 약 0.7초, 84쪽에서 약 1.4초 걸려 키를 누르고 있으면 몇 초씩 멈췄다.
+  const nudge = (this._tableNudge ??= { h: 0, v: 0, raf: 0 });
+  nudge.h += deltaH;
+  nudge.v += deltaV;
+  if (nudge.raf) return;
+  nudge.raf = requestAnimationFrame(() => {
+    const { h, v } = nudge;
+    nudge.h = 0;
+    nudge.v = 0;
+    nudge.raf = 0;
+    if (h !== 0 || v !== 0) applyTableNudge.call(this, h, v);
+  });
+}
+
+function applyTableNudge(this: any, deltaH: number, deltaV: number): void {
+  const ref = this.cursor.getSelectedTableRef();
+  if (!ref) return;
   try {
     const result = this.wasm.moveTableOffset(ref.sec, ref.ppi, ref.ci, deltaH, deltaV);
     // Undo 기록
@@ -733,21 +797,44 @@ export function moveSelectedPicture(this: any, key: 'ArrowUp' | 'ArrowDown' | 'A
     case 'ArrowDown':  deltaV = step;  break;
   }
 
+  // [doogle] 잇단 화살표(키 반복)는 한 프레임에 모아 한 번 적용한다. 개체 위치를 바꿀 때마다 엔진이 문서 전체를
+  // 다시 쪽 나눠 50쪽 문서에서 한 번에 약 1.2초 걸린다 — 키를 누르고 있으면 반복 입력이 쌓여 몇 초씩 멈췄다.
+  const nudge = (this._pictureNudge ??= { h: 0, v: 0, raf: 0 });
+  nudge.h += deltaH;
+  nudge.v += deltaV;
+  if (nudge.raf) return;
+  nudge.raf = requestAnimationFrame(() => {
+    const { h, v } = nudge;
+    nudge.h = 0;
+    nudge.v = 0;
+    nudge.raf = 0;
+    if (h !== 0 || v !== 0) applyPictureNudge.call(this, h, v);
+  });
+}
+
+function applyPictureNudge(this: any, deltaH: number, deltaV: number): void {
+  const refs = this.cursor.getSelectedPictureRefs();
+  const ref = this.cursor.getSelectedPictureRef();
+  if (!ref) return;
   // 다중 선택: 모든 선택된 개체를 동일 delta만큼 이동
   const targets = refs.length > 1 ? refs : [ref];
   try {
     for (const r of targets) {
       const props = getObjectProperties.call(this, r);
       if (props.treatAsChar) continue; // treat_as_char 개체는 이동 불가
-      const newHorzOffset = props.horzOffset + deltaH;
-      const newVertOffset = props.vertOffset + deltaV;
+      // [doogle] 오른쪽·아래 정렬 개체는 오프셋을 반대 방향으로 잰다 — 화살표 방향대로 움직이게 부호를 맞춘다.
+      const offH = offsetDeltaForAlign(props.horzAlign, deltaH);
+      const offV = offsetDeltaForAlign(props.vertAlign, deltaV);
+      const newHorzOffset = props.horzOffset + offH;
+      const newVertOffset = props.vertOffset + offV;
       setObjectProperties.call(this, r, {
         horzOffset: newHorzOffset,
         vertOffset: newVertOffset,
       });
-      const CmdClass = r.type === 'shape' || r.type === 'line' || r.type === 'group' ? MoveShapeCommand : MovePictureCommand;
+      // [doogle] OLE 는 코어에서 도형이다 — 그림 명령으로 기록하면 되돌릴 때 그림 속성 조회가 실패한다(끌기 경로와 같은 분류).
+      const CmdClass = r.type === 'shape' || r.type === 'line' || r.type === 'group' || r.type === 'ole' ? MoveShapeCommand : MovePictureCommand;
       this.executeOperation({ kind: 'record', command:
-        new CmdClass(r.sec, r.ppi, r.ci, deltaH, deltaV, props.horzOffset, props.vertOffset, r.cellPath),
+        new CmdClass(r.sec, r.ppi, r.ci, offH, offV, props.horzOffset, props.vertOffset, r.cellPath),
       });
     }
     // 연결선 자동 추적
@@ -782,46 +869,55 @@ export function updateMoveDrag(this: any, e: MouseEvent): void {
     this.moveDragState.hasMoved = true;
   }
 
-  // 이전 위치와의 차이를 HWPUNIT으로 변환 (1px = 7200/96 = 75 HWPUNIT)
-  const deltaXpx = px - this.moveDragState.lastPageX;
-  const deltaYpx = py - this.moveDragState.lastPageY;
-  const deltaH = Math.round(deltaXpx * 75);
-  const deltaV = Math.round(deltaYpx * 75);
-
-  if (deltaH === 0 && deltaV === 0) return;
-
+  // [doogle] 끄는 동안은 예비 테두리만 옮기고, 놓을 때 한 번만 엔진에 적용한다(finishMoveDrag).
+  // 예전에는 mousemove(프레임)마다 moveTableOffset 을 불러 매번 구역 전체를 다시 쪽 나눴다 —
+  // 42쪽 문서에서 프레임당 약 0.65초, 84쪽에서 약 1.4초 멈췄다(perfdrag 시험).
+  const state = this.moveDragState;
+  const deltaH = Math.round((px - state.startPageX) * 75); // 1px = 7200/96 = 75 HWPUNIT
+  const deltaV = Math.round((py - state.startPageY) * 75);
+  if (deltaH === state.totalDeltaH && deltaV === state.totalDeltaV) return;
+  state.totalDeltaH = deltaH;
+  state.totalDeltaV = deltaV;
+  state.lastPageX = px;
+  state.lastPageY = py;
   try {
-    const ref = this.moveDragState.tableRef;
-    const result = this.wasm.moveTableOffset(ref.sec, ref.ppi, ref.ci, deltaH, deltaV);
-    if (result.ppi !== ref.ppi || result.ci !== ref.ci) {
-      this.moveDragState.tableRef = { sec: ref.sec, ppi: result.ppi, ci: result.ci };
-      this.cursor.updateSelectedTableRef(ref.sec, result.ppi, result.ci);
-    }
-    this.moveDragState.lastPageX = px;
-    this.moveDragState.lastPageY = py;
-    this.moveDragState.totalDeltaH += deltaH;
-    this.moveDragState.totalDeltaV += deltaV;
-    this.eventBus.emit('document-changed');
-    this.renderTableObjectSelection();
+    const ref = state.tableRef;
+    state.previewBox ??= this.wasm.getTableBBox(ref.sec, ref.ppi, ref.ci);
+    const box = state.previewBox;
+    this.tableObjectRenderer?.renderDragPreview(
+      { pageIndex: box.pageIndex, x: box.x + deltaH / 75, y: box.y + deltaV / 75, width: box.width, height: box.height },
+      zoom,
+    );
   } catch (err) {
-    console.warn('[InputHandler] 표 이동 드래그 실패:', err);
+    console.warn('[InputHandler] 표 이동 예비선 실패:', err);
   }
 }
 
 export function finishMoveDrag(this: any): void {
   const state = this.moveDragState;
 
-  // Undo 기록: 드래그 전체를 하나의 명령으로 기록
+  // [doogle] 놓을 때 모은 이동량을 한 번 적용하고 되돌리기 한 단계로 기록한다.
   if (state) {
+    this.tableObjectRenderer?.clearDragPreview();
     const { totalDeltaH, totalDeltaV, startPpi, tableRef } = state;
     if (totalDeltaH !== 0 || totalDeltaV !== 0) {
-      this.executeOperation({ kind: 'record', command:
-        new MoveTableCommand(
-          tableRef.sec, startPpi, tableRef.ci,
-          totalDeltaH, totalDeltaV,
-          tableRef.ppi, tableRef.ci,
-        ),
-      });
+      try {
+        const result = this.wasm.moveTableOffset(tableRef.sec, tableRef.ppi, tableRef.ci, totalDeltaH, totalDeltaV);
+        if (result.ppi !== tableRef.ppi || result.ci !== tableRef.ci) {
+          this.cursor.updateSelectedTableRef(tableRef.sec, result.ppi, result.ci);
+        }
+        this.executeOperation({ kind: 'record', command:
+          new MoveTableCommand(
+            tableRef.sec, startPpi, tableRef.ci,
+            totalDeltaH, totalDeltaV,
+            result.ppi, result.ci,
+          ),
+        });
+        this.eventBus.emit('document-changed');
+      } catch (err) {
+        console.warn('[InputHandler] 표 이동 드래그 실패:', err);
+      }
+      this.renderTableObjectSelection();
     }
   }
   this.isMoveDragging = false;
@@ -839,7 +935,9 @@ export function finishMoveDrag(this: any): void {
     this.cursor.clearSelection();
     this.cursor.moveTo(state.pendingEnterCellHit);
     this.cursor.resetPreferredX();
-    this.cursor.setAnchor();
+    // [doogle] 기준점을 놓지 않는다 — 일반 클릭은 mouseup 에서 길이 0 선택을 풀지만 이 길은 mouseup 뒤라
+    // 기준점이 그대로 남았다. 그 뒤 줄 추가·안쪽 표 넣기·Tab 처럼 캐럿만 옮기는 명령을 하면 칸을 걸친 선택이
+    // 되어, 이어 친 글자·Enter 가 "유효하지 않은 셀 선택 범위" 예외로 버려졌다(무작위 조작 시험 시드 22·33).
     this.active = true;
     this.updateCaret();
     this.textarea.focus();
@@ -852,9 +950,11 @@ function applyKeyboardResize(
   key: ResizeArrowKey,
   operationType: string,
   build: (bboxes: CellBbox[], range: CellSelectionRange, key: ResizeArrowKey) => LocalResizeUpdate[],
+  snap?: { ctx: any; range: CellSelectionRange | null },
 ): void {
-  const ctx = this.cursor.getCellTableContext();
-  const range = this.cursor.getSelectedCellRange();
+  // [doogle] 프레임에 모아 적용할 때는 키를 누른 순간의 칸 선택을 쓴다(그 사이 Esc 로 풀려도 잃지 않게).
+  const ctx = snap ? snap.ctx : this.cursor.getCellTableContext();
+  const range = snap ? snap.range : this.cursor.getSelectedCellRange();
   if (!ctx || !range) return;
 
   // [#7442] 중첩 표 컨텍스트는 경로 API로 bbox를 얻고 경로 API로 적용한다 —
@@ -893,15 +993,58 @@ function applyKeyboardResize(
 
 /** Ctrl/Cmd+방향키 — 칸/줄 전체 크기 조절 (한컴 table(size).htm). */
 export function resizeCellByKeyboard(this: any, key: ResizeArrowKey): void {
-  applyKeyboardResize.call(this, key, 'resizeCellByKeyboard', buildColumnResizeUpdates);
+  queueKeyboardResize.call(this, 'cell', key);
+}
+
+/**
+ * [doogle] Ctrl/Alt+화살표 크기 조절의 키 반복을 한 프레임에 모아 한 번 적용한다.
+ * 한 번 누를 때마다 스냅샷 + 표 조판 + 구역 전체 쪽 나누기라 42쪽 문서에서 한 번에 약 0.7초,
+ * 84쪽에서 약 1.4초 걸려, 키를 누르고 있으면 반복 입력이 쌓여 몇 초씩 멈췄다.
+ * 같은 프레임에 들어온 같은 종류·같은 방향 키는 증분을 곱해 한 번에 적용한다(되돌리기도 한 단계).
+ */
+function queueKeyboardResize(this: any, mode: 'cell' | 'table', key: ResizeArrowKey): void {
+  type Item = { mode: 'cell' | 'table'; key: ResizeArrowKey; count: number; ctx: any; range: CellSelectionRange | null };
+  const q = (this._tableResizeQueue ??= { items: [] as Item[], raf: 0 });
+  const ctx = this.cursor.getCellTableContext();
+  const range = this.cursor.getSelectedCellRange();
+  if (!ctx) return;
+  const last: Item | undefined = q.items[q.items.length - 1];
+  if (last && last.mode === mode && last.key === key && JSON.stringify(last.range) === JSON.stringify(range)) last.count += 1;
+  else q.items.push({ mode, key, count: 1, ctx, range });
+  if (q.raf) return;
+  q.raf = requestAnimationFrame(() => {
+    const items = q.items;
+    q.items = [];
+    q.raf = 0;
+    for (const it of items) {
+      if (it.mode === 'cell') {
+        applyKeyboardResize.call(this, it.key, 'resizeCellByKeyboard', (b: CellBbox[], r: CellSelectionRange, k: ResizeArrowKey) =>
+          scaleResizeUpdates(buildColumnResizeUpdates(b, r, k), it.count), { ctx: it.ctx, range: it.range });
+      } else {
+        applyProportionalResize.call(this, it.key, it.count, it.ctx);
+      }
+    }
+  });
+}
+
+function scaleResizeUpdates(updates: LocalResizeUpdate[], n: number): LocalResizeUpdate[] {
+  if (n === 1) return updates;
+  return updates.map((u) => ({
+    ...u,
+    ...(u.widthDelta !== undefined ? { widthDelta: u.widthDelta * n } : {}),
+    ...(u.heightDelta !== undefined ? { heightDelta: u.heightDelta * n } : {}),
+  }));
 }
 
 /** 전체 표 비율 리사이즈 (phase 3, Ctrl+방향키) */
 export function resizeTableProportional(this: any, key: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight'): void {
-  const ctx = this.cursor.getCellTableContext();
+  queueKeyboardResize.call(this, 'table', key);
+}
+
+function applyProportionalResize(this: any, key: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight', count: number, ctx: any): void {
   if (!ctx) return;
 
-  const DELTA = 200; // 1 키스트로크 당 200 HWPUNIT
+  const DELTA = 200 * count; // 1 키스트로크 당 200 HWPUNIT (같은 프레임의 반복 키는 모아서)
   const isHoriz = (key === 'ArrowLeft' || key === 'ArrowRight');
   const delta = (key === 'ArrowRight' || key === 'ArrowDown') ? DELTA : -DELTA;
 

@@ -1,7 +1,7 @@
 import { ModalDialog } from './dialog';
 import { appendSvgMarkup } from './dom-utils';
 import type { WasmBridge } from '@/core/wasm-bridge';
-import type { CellProperties, TableProperties } from '@/core/types';
+import type { CellPathEntry, CellProperties, TableProperties } from '@/core/types';
 import type { EventBus } from '@/core/event-bus';
 import type { CommandServices } from '@/command/types';
 
@@ -42,7 +42,9 @@ interface TabDef {
 export class TableCellPropsDialog extends ModalDialog {
   private wasm: WasmBridge;
   private eventBus: EventBus;
-  private tableCtx: { sec: number; ppi: number; ci: number };
+  // [doogle] cellPath(깊이 2+)면 안쪽 표 — 마지막 항목의 controlIndex 가 그 표다. 평면 API 는
+  // 최외곽 표만 가리켜, 안쪽 표에서 열면 바깥 표 값을 보여 주고 바깥 표에 덮어썼다.
+  private tableCtx: { sec: number; ppi: number; ci: number; cellPath?: CellPathEntry[] };
   private cellIdx: number;
   /** 'table' = 표 선택 (6탭), 'cell' = 셀 선택 (4탭: 테두리·배경 제외) */
   private mode: 'table' | 'cell';
@@ -134,7 +136,7 @@ export class TableCellPropsDialog extends ModalDialog {
   constructor(
     wasm: WasmBridge,
     eventBus: EventBus,
-    tableCtx: { sec: number; ppi: number; ci: number },
+    tableCtx: { sec: number; ppi: number; ci: number; cellPath?: CellPathEntry[] },
     cellIdx: number,
     mode: 'table' | 'cell' = 'cell',
     services?: CommandServices,
@@ -148,13 +150,24 @@ export class TableCellPropsDialog extends ModalDialog {
     this.services = services;
   }
 
+  /** [doogle] 안쪽 표면 그 표를 가리키는 경로 JSON, 최상위 표면 null. */
+  private nestedPathJson(): string | null {
+    const p = this.tableCtx.cellPath;
+    return p && p.length > 1 ? JSON.stringify(p) : null;
+  }
+
   show(): void {
     super.show();
     this.dialog.classList.add('tcp-dialog');
     // 속성 조회
     const { sec, ppi, ci } = this.tableCtx;
-    this.cellProps = this.wasm.getCellProperties(sec, ppi, ci, this.cellIdx);
-    this.tableProps = this.wasm.getTableProperties(sec, ppi, ci);
+    const path = this.nestedPathJson();
+    this.cellProps = path
+      ? this.wasm.getCellPropertiesByPath(sec, ppi, path, this.cellIdx)
+      : this.wasm.getCellProperties(sec, ppi, ci, this.cellIdx);
+    this.tableProps = path
+      ? this.wasm.getTablePropertiesByPath(sec, ppi, path)
+      : this.wasm.getTableProperties(sec, ppi, ci);
     this.populateFields();
   }
 
@@ -1462,7 +1475,20 @@ export class TableCellPropsDialog extends ModalDialog {
       }
     }
 
+    const path = this.nestedPathJson();
+    if (path) {
+      // [doogle] 엔진은 안쪽 표의 캡션을 경로로 바꾸지 못해 `hasCaption` 키만 있어도 거절한다 —
+      // 그러면 창 전체 적용이 실패해 아무것도 바뀌지 않았다. 안쪽 표에서는 캡션 항목을 보내지 않는다.
+      for (const k of ['hasCaption', 'captionDirection', 'captionVertAlign', 'captionSpacing', 'captionWidth']) {
+        delete newTableProps[k];
+      }
+    }
     const applyProps = () => {
+      if (path) {
+        this.wasm.setCellPropertiesByPath(sec, ppi, path, this.cellIdx, newCellProps as Partial<CellProperties>);
+        this.wasm.setTablePropertiesByPath(sec, ppi, path, newTableProps as Partial<TableProperties>);
+        return;
+      }
       this.wasm.setCellProperties(sec, ppi, ci, this.cellIdx, newCellProps as Partial<CellProperties>);
       this.wasm.setTableProperties(sec, ppi, ci, newTableProps as Partial<TableProperties>);
     };

@@ -23,6 +23,7 @@
  * 저장 안 한 새 문서(키 없음)의 지점은 지금처럼 세션 한정이다.
  */
 import { Engine } from './engine-adapter.ts';
+import { remapCaretAfterEdit } from './caret.ts';
 import {
   MAX_BLOB_BYTES, hashBytes, planPrune, sweepStore,
   type CheckpointStore, type StoredNode, type StoredTree,
@@ -57,6 +58,14 @@ interface NodeRecord extends CheckpointNode {
 
 /** 스냅샷을 들고 있는 지점 수 상한 — 실행 취소 스냅샷 몫을 너무 많이 먹지 않게 */
 const MAX_LIVE = 24;
+
+/**
+ * 두글 에이전트가 한 문서의 엔진 스냅샷 저장소(상한 100, 실행 취소와 같이 쓴다)에서 동시에 쥐는 최대 수.
+ * 지점 MAX_LIVE(+ 지점을 남기는 순간 1) · 전체 모드 undo 지점 5(+ 넣는 순간 1) · 쓰기 한 번의 복원·undo 지점 2 ·
+ * 저장 바이트 되살리기 1 · 여유 1. 실행 취소 예산은 이만큼 덜 쓴다(WasmBridge.snapshotReserve) — 안 그러면
+ * 합이 상한을 넘어 코어가 가장 오래된 스냅샷(사용자의 실행 취소 항목·"처음 상태" 지점)을 말없이 버린다.
+ */
+export const AGENT_SNAPSHOT_RESERVE = MAX_LIVE + 1 + 5 + 1 + 2 + 1 + 1;
 /** 불러온 나무에서 미리 읽어 둘 바이트 합 */
 const PREFETCH_BYTES = 24 * 1024 * 1024;
 
@@ -496,14 +505,40 @@ export class CheckpointTree implements HistoryApi {
 
   /** 스냅샷(없거나 실패하면 저장 바이트)으로 문서를 되돌린다. 바이트를 읽어 와야 하면 'fetch' */
   private restoreInto(target: NodeRecord): 'done' | 'fetch' {
+    // transaction 안에서 던지지 않는다 — 던지면 studio 의 명령 실패 복구를 타고(확인이 어긋나면 문서 편집이
+    // 잠긴다), 원인이 StudioCommandError 로 감싸져 아래의 실패 종류 판단(엔진 없음/바이트 깨짐)이 틀린다.
+    // 실패는 tx.noChange() 로 "무변경"으로 끝내고 밖에서 다룬다(restore/import 는 실패하면 문서를 건드리지 않는다).
     if (target.snapshot !== null) {
       const snapshot = target.snapshot;
+      let failure: unknown = null;
+      /** 복원 자체가 실패했다(스냅샷이 축출됨) — 편집 모드가 작업을 받지 않은 것과 다르다 */
+      let restoreFailed = false as boolean;
       try {
-        this.deps.transaction('doogle:checkout', (doc) => {
-          new Engine(doc).restoreSnapshot(snapshot);
+        this.deps.transaction('doogle:checkout', (doc, tx) => {
+          try {
+            const engine = new Engine(doc);
+            engine.restoreSnapshot(snapshot);
+            tx?.remapCaret?.((pos) => remapCaretAfterEdit(engine, pos, []));
+          } catch (error) {
+            restoreFailed = true;
+            if (!tx) throw error;
+            tx.noChange();
+            failure = error ?? new Error('restoreSnapshot failed');
+          }
         });
-        return 'done';
       } catch (error) {
+        failure = error ?? new Error('checkout failed');
+      }
+      if (failure === null) return 'done';
+      if (!restoreFailed) {
+        // 편집 모드(머리말 편집·양식 모드 등)가 작업을 받지 않았다 — 스냅샷은 멀쩡하다. 지점을 잃은 것으로 적지 않는다.
+        throw new DoogleToolError(
+          'CHECKOUT_FAILED',
+          `지금은 문서를 되돌릴 수 없습니다(${failure instanceof Error ? failure.message : String(failure)}). 편집 중인 머리말·글상자 등에서 나온 뒤 다시 해 보세요.`,
+        );
+      }
+      {
+        const error = failure;
         target.snapshot = null;
         if (!this.bytesOf(target)) {
           if (this.canFetch(target)) return 'fetch';
@@ -518,21 +553,50 @@ export class CheckpointTree implements HistoryApi {
     }
     const bytes = this.bytesOf(target)!;
     let restored: number | null = null;
+    /** 바이트를 읽다(import) 실패했으면 'import', 복원·편집 모드 거절이면 'apply' */
+    let stage = null as 'import' | 'apply' | null;
+    let failure: unknown = null;
     try {
-      this.deps.transaction('doogle:checkout', (doc) => {
+      this.deps.transaction('doogle:checkout', (doc, tx) => {
         const engine = new Engine(doc);
-        const sid = engine.importSnapshot(bytes);
+        let sid: number;
+        try {
+          sid = engine.importSnapshot(bytes);
+        } catch (error) {
+          if (!tx) throw Object.assign(error instanceof Error ? error : new Error(String(error)), { checkoutStage: 'import' });
+          tx.noChange();
+          stage = 'import';
+          failure = error ?? new Error('importSnapshot failed');
+          return;
+        }
         try {
           engine.restoreSnapshot(sid);
+          tx?.remapCaret?.((pos) => remapCaretAfterEdit(engine, pos, []));
         } catch (error) {
           engine.discardSnapshot(sid);
-          throw error;
+          if (!tx) throw error;
+          tx.noChange();
+          stage = 'apply';
+          failure = error ?? new Error('restoreSnapshot failed');
+          return;
         }
         restored = sid;
       });
     } catch (error) {
+      failure = error ?? new Error('checkout failed');
+      stage ??= (error as { checkoutStage?: string } | null)?.checkoutStage === 'import' ? 'import' : 'apply';
+    }
+    if (failure !== null) {
+      const error = failure;
       if (error instanceof DoogleToolError && error.code === 'ENGINE_UNSUPPORTED') {
         throw new DoogleToolError('CHECKPOINT_LOST', '이 문서 엔진은 저장된 지점을 되살리지 못합니다(importSnapshot 없음). 앱을 업데이트하세요.');
+      }
+      if (stage !== 'import') {
+        // 바이트는 멀쩡하다(복원·편집 모드가 거절) — 지점을 잃은 것으로 적지 않는다. 다시 해 볼 수 있다.
+        throw new DoogleToolError(
+          'CHECKOUT_FAILED',
+          `이 지점으로 되돌아가지 못했습니다(${error instanceof Error ? error.message : String(error)}). 잠시 뒤 다시 해 보거나 실행 취소(Ctrl+Z)를 쓰세요.`,
+        );
       }
       // 바이트가 깨졌다 — 이 지점은 되돌아갈 수 없다
       target.cache = undefined;

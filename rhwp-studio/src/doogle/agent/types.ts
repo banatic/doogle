@@ -117,6 +117,26 @@ export interface CanvasLike {
 /**
  * 실행기 의존성. 두글 studio 진입점(agent F)이 WasmBridge·PluginHost·EventBus 로 채운다.
  */
+/** 사용자 캐럿 자리 (studio DocumentPosition 의 필요한 필드) */
+export interface CaretPosition {
+  sectionIndex: number;
+  paragraphIndex: number;
+  charOffset: number;
+  parentParaIndex?: number;
+  controlIndex?: number;
+  cellIndex?: number;
+  cellParaIndex?: number;
+  cellPath?: Array<{ controlIndex: number; cellIndex: number; cellParaIndex: number }>;
+  isTextBox?: boolean;
+  [key: string]: unknown;
+}
+
+/** transaction 안에서 쓰는 손잡이 — noChange(무변경), remapCaret(쓰기 뒤 사용자 캐럿 자리 고치기) */
+export interface TxControl {
+  noChange(): void;
+  remapCaret?(fn: (pos: CaretPosition) => CaretPosition | null): void;
+}
+
 export interface DoogleAgentDeps {
   /** 지금 열린 문서. 없으면 null — 도구는 NO_DOCUMENT 로 거절한다. */
   getDocument(): EngineDoc | null;
@@ -128,7 +148,7 @@ export interface DoogleAgentDeps {
    * 화면 갱신을 남기지 않는다. 실행기는 예상된 도구 실패를 던지지 않고 이 경로로 끝낸다: studio 의 명령 실패
    * 복구(롤백 확인)를 타면 확인이 어긋날 때 문서 편집이 통째로 잠기기 때문이다.
    */
-  transaction<T>(label: string, fn: (doc: EngineDoc, tx?: { noChange(): void }) => T): T;
+  transaction<T>(label: string, fn: (doc: EngineDoc, tx?: TxControl) => T): T;
   /** 문서 변경 이벤트 원천 (EventBus). 사용자 편집도 revision 을 올리게 한다. */
   events?: EventSourceLike;
   /** 문서 인스턴스 번호 (문서 교체 시 바뀐다) — WasmBridge.documentGeneration 등. */

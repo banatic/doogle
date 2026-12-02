@@ -92,10 +92,14 @@ export function mountFontNotice(statusBar: HTMLElement): void {
     if (target && (pop.contains(target) || chip.contains(target))) return;
     close();
   }, true);
+  // 마우스로 열어도 편집 입력의 초점을 빼앗지 않는다 — 빼앗으면 닫은 뒤 친 글자가 어디에도 안 들어갔다.
+  chip.addEventListener('mousedown', (event) => { if (event.button === 0) event.preventDefault(); });
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || !open) return;
+    // 초점이 창 안에 있었을 때만(키보드로 들어온 경우) 표시 단추로 돌려준다
+    const inside = pop.contains(document.activeElement);
     close();
-    chip.focus();
+    if (inside) chip.focus();
   });
   window.addEventListener('resize', close);
 

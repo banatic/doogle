@@ -52,6 +52,15 @@ function closePicker(): void {
     currentPicker = null;
   }
   document.removeEventListener('mousedown', onOutsideClick, true);
+  document.removeEventListener('keydown', onEscape, true);
+}
+
+// [doogle] Esc 로 닫는다 — 바깥 누르기로만 닫혀서, 연 뒤 Esc 를 누르면 고르기 판이 남은 채 Esc 가 편집기로 갔다.
+function onEscape(e: KeyboardEvent): void {
+  if (e.key !== 'Escape' || !currentPicker) return;
+  e.preventDefault();
+  e.stopPropagation();
+  closePicker();
 }
 
 function onOutsideClick(e: MouseEvent): void {
@@ -108,6 +117,7 @@ export function showShapePicker(anchorEl: HTMLElement, opts: ShapePickerOptions)
 
   document.body.appendChild(panel);
   currentPicker = panel;
+  document.addEventListener('keydown', onEscape, true);
 
   setTimeout(() => {
     document.addEventListener('mousedown', onOutsideClick, true);

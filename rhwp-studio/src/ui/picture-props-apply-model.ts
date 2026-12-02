@@ -1,4 +1,5 @@
 import type { CellPathLike, PictureProperties, ShapeProperties } from '@/core/types';
+import { MIN_SIZE_HWP } from '@/engine/picture-resize';
 
 export type PicturePropsObjectType = 'image' | 'shape' | 'line' | 'group' | 'ole';
 
@@ -210,7 +211,20 @@ function addChangedSize(
   current: number,
 ): void {
   if (untouchedMm(raw, current)) return;
-  patch[key] = Math.max(0, mmToHwp(raw));
+  patch[key] = Math.min(MAX_OBJECT_SIZE_HWP, Math.max(0, mmToHwp(raw)));
+}
+
+/**
+ * [doogle] 개체 크기 상한(HWPUNIT). 종전에는 3960mm 같은 값을 그대로 받아 15000px 개체를 만들었다.
+ * 한컴의 정확한 상한은 확인하지 못했다 — 가장 큰 표준 용지(A0 긴 변 1189mm)를 보수적 상한으로 쓴다.
+ */
+export const MAX_OBJECT_SIZE_MM = 1189;
+const MAX_OBJECT_SIZE_HWP = Math.round(MAX_OBJECT_SIZE_MM * HWP_PER_MM);
+
+/** [doogle] 회전각을 0~359 로 정규화한다(400 → 40, -30 → 330). */
+export function normalizeRotation(deg: number): number {
+  const r = Math.round(deg) % 360;
+  return r < 0 ? r + 360 : r;
 }
 
 /**
@@ -305,7 +319,8 @@ function appendTransform(
   form: PicturePropsApplyForm['transform'],
 ): void {
   if (form.rotation && !form.rotation.disabled) {
-    addChanged(patch, 'rotationAngle', integerOr(form.rotation.value, 0), props.rotationAngle ?? 0);
+    // [doogle] 0~359 로 정규화해 저장한다 — 종전에는 400° 가 그대로 저장됐다.
+    addChanged(patch, 'rotationAngle', normalizeRotation(integerOr(form.rotation.value, 0)), props.rotationAngle ?? 0);
   }
   if (form.horzFlip && !form.horzFlip.disabled) {
     addChanged(patch, 'horzFlip', form.horzFlip.value, Boolean(props.horzFlip));
@@ -568,6 +583,11 @@ export function buildPicturePropsPatch(
 
   if (objectType === 'image') {
     appendImagePatch(patch, props, form);
+    // [doogle] 크기 칸·확대 비율에 0(또는 음수)을 넣으면 종전에는 그림이 0×0 이 되어 보이지도 고를 수도 없었다.
+    // 끌어 크기 조절과 같은 하한(MIN_SIZE_HWP, 약 1mm)으로 올린다. 도형·선은 높이 0 이 정당할 수 있어 그대로 둔다.
+    for (const key of ['width', 'height'] as const) {
+      if (typeof patch[key] === 'number') patch[key] = Math.max(MIN_SIZE_HWP, patch[key] as number);
+    }
   } else if (shapeProps) {
     if (objectType === 'ole') appendOlePatch(patch, props, shapeProps, form);
     else appendNonOleShapePatch(patch, shapeProps, form);

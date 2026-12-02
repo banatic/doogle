@@ -538,8 +538,20 @@ export class Toolbar {
         if (popup && !popup.contains(e.target as Node) && e.target !== btn) {
           popup.remove(); popup = null;
           document.removeEventListener('mousedown', close);
+          document.removeEventListener('keydown', onEsc, true);
         }
       };
+      // [doogle] Esc 로도 닫는다 — 바깥 누르기로만 닫혀서 Esc 를 누르면 판이 남은 채 Esc 가 편집기로 갔다.
+      const onEsc = (e: KeyboardEvent) => {
+        if (e.key !== 'Escape') return;
+        document.removeEventListener('keydown', onEsc, true);
+        document.removeEventListener('mousedown', close);
+        if (!popup) return;
+        e.preventDefault();
+        e.stopPropagation();
+        popup.remove(); popup = null;
+      };
+      document.addEventListener('keydown', onEsc, true);
       setTimeout(() => document.addEventListener('mousedown', close), 0);
     };
 

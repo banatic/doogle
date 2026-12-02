@@ -3,7 +3,7 @@ import { applyCommandThroughRouter } from './dialog-apply';
 import { SetCellBorderFillCommand } from '@/engine/command';
 import type { CellBorderFillTarget } from '@/engine/command';
 import type { WasmBridge } from '@/core/wasm-bridge';
-import type { CellBbox, CellProperties } from '@/core/types';
+import type { CellBbox, CellPathEntry, CellProperties } from '@/core/types';
 import type { EventBus } from '@/core/event-bus';
 import type { CommandServices } from '@/command/types';
 
@@ -85,7 +85,8 @@ type CellRange = { startRow: number; startCol: number; endRow: number; endCol: n
 export class CellBorderBgDialog extends ModalDialog {
   private wasm: WasmBridge;
   private eventBus: EventBus;
-  private tableCtx: { sec: number; ppi: number; ci: number };
+  // [doogle] cellPath(깊이 2+)면 안쪽 표 — 평면 API 는 최외곽 표를 가리켜 안쪽 표에서 열면 바깥 표에 칠했다.
+  private tableCtx: { sec: number; ppi: number; ci: number; cellPath?: CellPathEntry[] };
   private cellIdx: number;
   private applyMode: 'each' | 'asOne';
   private selectionRange: CellRange | null;
@@ -138,7 +139,7 @@ export class CellBorderBgDialog extends ModalDialog {
   constructor(
     wasm: WasmBridge,
     eventBus: EventBus,
-    tableCtx: { sec: number; ppi: number; ci: number },
+    tableCtx: { sec: number; ppi: number; ci: number; cellPath?: CellPathEntry[] },
     cellIdx: number,
     applyMode: 'each' | 'asOne' = 'each',
     selectionRange: CellRange | null = null,
@@ -158,10 +159,19 @@ export class CellBorderBgDialog extends ModalDialog {
     super.show();
     this.dialog.classList.add('tcp-border-bg-dialog');
     const { sec, ppi, ci } = this.tableCtx;
-    this.cellProps = this.applyMode === 'each'
-      ? this.wasm.getCellOwnProperties(sec, ppi, ci, this.cellIdx)
-      : this.wasm.getCellProperties(sec, ppi, ci, this.cellIdx);
+    const path = this.nestedPathJson();
+    this.cellProps = path
+      ? this.wasm.getCellPropertiesByPath(sec, ppi, path, this.cellIdx)
+      : this.applyMode === 'each'
+        ? this.wasm.getCellOwnProperties(sec, ppi, ci, this.cellIdx)
+        : this.wasm.getCellProperties(sec, ppi, ci, this.cellIdx);
     this.populateFields();
+  }
+
+  /** [doogle] 안쪽 표면 그 표를 가리키는 경로 JSON, 최상위 표면 null. */
+  private nestedPathJson(): string | null {
+    const p = this.tableCtx.cellPath;
+    return p && p.length > 1 ? JSON.stringify(p) : null;
   }
 
   protected createBody(): HTMLElement {
@@ -993,7 +1003,9 @@ export class CellBorderBgDialog extends ModalDialog {
         endCol >= range.startCol;
     };
 
-    for (const bbox of this.wasm.getTableCellBboxes(sec, ppi, ci)) {
+    const path = this.nestedPathJson();
+    const bboxes = path ? this.wasm.getTableCellBboxesByPath(sec, ppi, path) : this.wasm.getTableCellBboxes(sec, ppi, ci);
+    for (const bbox of bboxes) {
       if (overlaps(bbox)) indices.add(bbox.cellIdx);
     }
     return [...indices];
@@ -1038,11 +1050,12 @@ export class CellBorderBgDialog extends ModalDialog {
         ? this.diagScopeRadios
         : this.borderScopeRadios;
     const scope = scopeRadios?.find(r => r.checked)?.value ?? 'selected';
+    const nestedPath = this.nestedPathJson();
     // [#5959] 적용 대상을 데이터로 고정한다 — 커맨드 execute 가 다시 읽지 않는다.
     const buildTargets = (): CellBorderFillTarget => {
       if (this.applyMode === 'asOne') {
         if (scope === 'all') {
-          const dims = this.wasm.getTableDimensions(sec, ppi, ci);
+          const dims = nestedPath ? this.wasm.getTableDimensionsByPath(sec, ppi, nestedPath) : this.wasm.getTableDimensions(sec, ppi, ci);
           return {
             kind: 'zone',
             range: {
@@ -1057,7 +1070,7 @@ export class CellBorderBgDialog extends ModalDialog {
         return { kind: 'cells', cellIdxes: [this.cellIdx] };
       }
       if (scope === 'all') {
-        const dims = this.wasm.getTableDimensions(sec, ppi, ci);
+        const dims = nestedPath ? this.wasm.getTableDimensionsByPath(sec, ppi, nestedPath) : this.wasm.getTableDimensions(sec, ppi, ci);
         const all = Array.from({ length: dims.cellCount }, (_, i) => i);
         return { kind: 'cells', cellIdxes: all };
       }
@@ -1085,7 +1098,25 @@ export class CellBorderBgDialog extends ModalDialog {
       });
     };
     const ih = this.services?.getInputHandler();
-    if (ih) {
+    if (ih && nestedPath) {
+      // [doogle] 안쪽 표: 경로 API 로 칠하고 스냅샷으로 되돌리기에 남긴다
+      // (속성쌍 역연산 커맨드 SetCellBorderFillCommand 는 평면 표만 다룬다).
+      const targets = buildTargets();
+      ih.executeOperation({
+        kind: 'snapshot',
+        operationType: 'cellBorderFill',
+        operation: (wasm) => {
+          if (targets.kind === 'zone') {
+            wasm.setCellZonePropertiesByPath(sec, ppi, nestedPath, targets.range, newProps as Partial<CellProperties>);
+          } else {
+            for (const cellIdx of targets.cellIdxes) {
+              wasm.setCellPropertiesByPath(sec, ppi, nestedPath, cellIdx, newProps as Partial<CellProperties>);
+            }
+          }
+          return ih.getCursorPosition();
+        },
+      });
+    } else if (ih) {
       applyCommandThroughRouter({
         services: this.services,
         label: 'CellBorderBgDialog',

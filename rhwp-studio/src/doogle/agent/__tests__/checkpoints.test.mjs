@@ -399,3 +399,84 @@ test('checkpoints: an executor made before the document loaded does not wipe the
   assert.ok(node, 'the turn left a checkpoint');
   assert.deepEqual(rt.history.nodes().map((n) => n.kind), ['origin', 'agent']);
 });
+
+// [E2E D4] transaction 이 studio 명령 경계처럼 굴 때 — 안에서 던진 오류는 감싸지고, 편집 모드는 작업을 거절할 수 있다.
+function hostLike(paras) {
+  const doc = new MiniDoc(paras);
+  let t = 1000;
+  const host = { refuse: false, wrapped: 0 };
+  const rt = createDoogleAgentRuntime({
+    getDocument: () => doc,
+    transaction: (_label, fn) => {
+      if (host.refuse) throw new Error('현재 편집 모드에서 거절된 작업입니다');
+      const tx = { unchanged: false, noChange() { this.unchanged = true; } };
+      try { return fn(doc, tx); } catch (cause) {
+        host.wrapped++;
+        const e = new Error('Studio 편집 명령을 완료하지 못했습니다.'); e.name = 'StudioCommandError'; e.cause = cause; throw e;
+      }
+    },
+    now: () => (t += 1000),
+  });
+  const write = async (text) => {
+    const r = await rt.executeTool('insert_text', { expectedRevision: rt.revision(), paraIdx: 0, charOffset: 0, text }, { origin: 'agent', threadId: 't1', mode: 'full' });
+    assert.ok(r.ok, JSON.stringify(r));
+  };
+  return { doc, rt, h: rt.history, write, host };
+}
+
+test('checkout: a refused transaction (edit mode) keeps the node usable — not marked lost', async () => {
+  const { doc, h, write, host } = hostLike(['본문']);
+  h.beginTurn('t1', 'k1', 'A'); await write('A'); const a = h.endTurn('k1');
+  h.beginTurn('t1', 'k2', 'B'); await write('B'); h.endTurn('k2');
+  host.refuse = true;
+  assert.throws(() => h.checkout(a.id), (e) => e.code === 'CHECKOUT_FAILED');
+  assert.equal(h.nodes().find((n) => n.id === a.id).lost, undefined);
+  host.refuse = false;
+  assert.equal(h.checkout(a.id).changed, true);
+  assert.equal(doc.paras[0], 'A본문');
+});
+
+test('checkout: an evicted snapshot is handled without throwing through the transaction', async () => {
+  const { doc, h, write, host } = hostLike(['본문']);
+  h.beginTurn('t1', 'k1', 'A'); await write('A'); const a = h.endTurn('k1');
+  h.beginTurn('t1', 'k2', 'B'); await write('B'); h.endTurn('k2');
+  doc.snaps.clear(); // 코어가 스냅샷을 말없이 버렸다
+  assert.throws(() => h.checkout(a.id), (e) => e.code === 'CHECKPOINT_LOST');
+  assert.equal(host.wrapped, 0, 'transaction 안에서 던져 명령 실패 복구를 탔다');
+  assert.equal(doc.paras[0], 'BA본문');
+});
+
+test('checkout: an engine without importSnapshot keeps the stored bytes (not treated as corrupt)', async () => {
+  resetCheckpointSweepForTests();
+  const store = new MemoryCheckpointStore();
+  const doc = new MiniDoc(['본문']);
+  delete doc.importSnapshot;
+  MiniDoc.prototype.importSnapshot && Object.defineProperty(doc, 'importSnapshot', { value: undefined });
+  let t = 1000;
+  const rt = createDoogleAgentRuntime({
+    getDocument: () => doc,
+    transaction: (_l, fn) => { const tx = { noChange() {} }; try { return fn(doc, tx); } catch (cause) { const e = new Error('Studio 편집 명령을 완료하지 못했습니다.'); e.name = 'StudioCommandError'; e.cause = cause; throw e; } },
+    now: () => (t += 1000),
+    documentKey: () => 'name:doc',
+    checkpointStore: store,
+  });
+  const h = rt.history;
+  await h.flush?.();
+  h.beginTurn('t1', 'k1', 'A');
+  let r = await rt.executeTool('insert_text', { expectedRevision: rt.revision(), paraIdx: 0, charOffset: 0, text: 'A' }, { origin: 'agent', threadId: 't1', mode: 'full' });
+  assert.ok(r.ok);
+  const a = h.endTurn('k1');
+  h.beginTurn('t1', 'k2', 'B');
+  r = await rt.executeTool('insert_text', { expectedRevision: rt.revision(), paraIdx: 0, charOffset: 0, text: 'B' }, { origin: 'agent', threadId: 't1', mode: 'full' });
+  assert.ok(r.ok);
+  h.endTurn('k2');
+  await new Promise((res) => setTimeout(res, 20));
+  doc.snaps.delete([...doc.snaps.keys()].find(() => true)); // 아무 스냅샷이나 하나 버린다(뿌리)
+  for (const id of [...doc.snaps.keys()]) doc.snaps.delete(id); // 메모리 스냅샷 모두 축출
+  const out = h.checkout(a.id);
+  const res = out.pending ? await out.pending : out;
+  assert.match(String(res.error ?? ''), /importSnapshot/);
+  const node = h.nodes().find((n) => n.id === a.id);
+  assert.equal(node.lost, undefined, '저장 바이트가 깨진 것으로 잘못 적혔다');
+  assert.equal(node.stored, true);
+});

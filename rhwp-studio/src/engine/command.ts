@@ -645,6 +645,18 @@ export function deleteTextWithMutationEffects(
   return IMMEDIATE_TEXT_MUTATION_EFFECTS;
 }
 
+/** [doogle] 셀 캐럿(논리 오프셋) → 글자 오프셋 자리. 변환 API 가 없거나 실패하면 그대로. */
+function cellTextPosition(wasm: WasmBridge, pos: DocumentPosition): DocumentPosition {
+  try {
+    const off = wasm.logicalToTextOffsetInCellByPath?.(
+      pos.sectionIndex, pos.parentParaIndex!, cellPathJsonForPara(pos, cellParaIndexOf(pos)), pos.charOffset,
+    );
+    return typeof off === 'number' && off !== pos.charOffset ? { ...pos, charOffset: off } : pos;
+  } catch {
+    return pos;
+  }
+}
+
 function doDeleteTextImmediate(wasm: WasmBridge, pos: DocumentPosition, count: number): void {
   if (isNestedCell(pos)) {
     wasm.deleteTextInCellByPath(pos.sectionIndex, pos.parentParaIndex!, cellPathJson(pos), pos.charOffset, count);
@@ -790,7 +802,9 @@ export class InsertTextCommand implements EditCommand {
     // [#2337-review] 삭제 count 는 char(Unicode scalar) 단위다. UTF-16 length 를 넘기면
     // astral 문자에서 실제보다 많이 지워 인접 문자를 잃는다 → HF/FN 과 동일하게 charCount.
     // 문단 끝의 개체 뒤 입력은 텍스트 끝에 들어가므로 실제 삽입 시작에서 지운다.
-    const position = isCell(this.position) ? this.position : {
+    // [doogle] 셀도 캐럿은 논리 오프셋(인라인 개체 자리 포함)이고 삭제 API 는 글자 오프셋이다. 바꾸지 않으면
+    // 개체 뒤에 친 글자를 되돌릴 때 엉뚱한 글자를 지웠다(BlogForm_BookReview.hwp 첫 칸: "Edit " 되돌리기 → "E" 남음).
+    const position = isCell(this.position) ? cellTextPosition(wasm, this.position) : {
       ...this.position,
       charOffset: Math.min(
         this.position.charOffset,
@@ -1049,18 +1063,59 @@ export class MergeParagraphCommand implements EditCommand {
   execute(wasm: WasmBridge): DocumentPosition {
     const { sectionIndex: sec, paragraphIndex: para } = this.position;
     // 병합 전 이전 문단 길이 기억
-    this.mergePointOffset = wasm.getParagraphLength(sec, para - 1);
-    this.removedParaMeta = JSON.parse(wasm.mergeParagraph(sec, para)).removedParaMeta;
+    // [doogle] 논리 길이(글자처럼 놓인 표·그림 등 개체 자리 포함)로 기억한다. 분할(split_at)은 논리
+    // 오프셋을 받으므로 글자 길이로 되돌리면 개체가 뒤 문단으로 넘어간다 — 표 뒤 빈 문단에서
+    // Backspace → 캐럿이 표 앞(0)에 서고, 되돌리기는 표 앞에 빈 문단을 만들어 원래 구조로 못 돌아왔다.
+    this.mergePointOffset = wasm.getLogicalLength(sec, para - 1);
+    this.fragmentId = captureMergeFragment(wasm, sec, para - 1);
+    try {
+      this.removedParaMeta = JSON.parse(wasm.mergeParagraph(sec, para)).removedParaMeta;
+    } catch (error) {
+      this.discard(wasm);
+      throw error;
+    }
     return { sectionIndex: sec, paragraphIndex: para - 1, charOffset: this.mergePointOffset };
   }
 
   undo(wasm: WasmBridge): DocumentPosition {
     const { sectionIndex: sec, paragraphIndex: para } = this.position;
-    wasm.splitParagraph(sec, para - 1, this.mergePointOffset, this.removedParaMeta);
+    if (this.fragmentId !== null) {
+      wasm.restoreDeleteFragment(this.fragmentId);
+      this.fragmentId = null;
+    } else {
+      wasm.splitParagraph(sec, para - 1, this.mergePointOffset, this.removedParaMeta);
+    }
     return { ...this.position };
   }
 
+  /** [doogle] 병합 전 두 문단의 조각 — 되돌리기를 정확한 역연산으로 만든다 */
+  private fragmentId: number | null = null;
+
+  discard(wasm: WasmBridge): void {
+    if (this.fragmentId !== null) {
+      wasm.discardDeleteFragment(this.fragmentId);
+      this.fragmentId = null;
+    }
+  }
+
   mergeWith(): null { return null; }
+}
+
+/**
+ * [doogle] 문단 합치기 전 두 문단(para, para+1)을 조각으로 떠 둔다.
+ *
+ * 합치기의 되돌리기를 "합친 자리에서 다시 나누기"로 하면 정확한 역연산이 아니다 — 빈 문단의 글자 모양,
+ * 나눌 때 옮기지 않는 구조 개체(쪽 번호 감추기 등), 문단 끝 글자 모양이 원래대로 돌아오지 않았다
+ * (견본 kps-ai.hwp 16문단 처음 Backspace → 되돌리기에서 감추기 개체가 앞 문단에 남는다).
+ * 선택 삭제와 같은 조각 저장소(captureDeleteRange / restoreDeleteFragment)로 두 문단을 그대로 되살린다.
+ * 조각 API 가 없거나 실패하면 null — 종전의 나누기 되돌리기로 물러난다.
+ */
+function captureMergeFragment(wasm: WasmBridge, sec: number, firstPara: number): number | null {
+  try {
+    return wasm.captureDeleteRange(sec, firstPara, firstPara + 1);
+  } catch {
+    return null;
+  }
 }
 
 // ─── [#5769] 선택 영역 삭제 — 조각(fragment) 경로 ───────
@@ -1325,10 +1380,24 @@ export class ApplyCharFormatCommand implements EditCommand {
     const last = cell ? cellParaIndexOf(end) : end.paragraphIndex;
     // 모든 before를 변경 전에 확보한다. 구버전 WASM/잘못된 범위는 mutation 전에 실패한다.
     this.entries = [];
+    // [doogle] 본문 캐럿 오프셋은 논리 오프셋(글자처럼 놓인 표·그림 자리 포함)이고 글자 서식 API 는 글자
+    // 오프셋을 받는다. 바꾸지 않으면 개체 뒤 글자 서식이 한 칸씩 밀려 엉뚱한 글자에 걸리고, 문단 끝까지
+    // 고르면 "범위 초과"로 명령이 실패했다. 셀 문단은 변환 API 가 없어 종전대로 둔다(표 영역).
+    // [doogle] 셀 문단도 같다 — 칸에 인라인 개체 자리가 있으면(BlogForm_BookReview.hwp 첫 표 칸: 글자 0, 캐럿 1)
+    // 논리 오프셋을 그대로 넘겨 "글자 모양 구간: 범위 1..6, 문단 길이 5" 로 실패했다. 경로판 변환으로 바꾼다.
+    const toText = (p: number, off: number): number => {
+      if (cell) {
+        const converted = wasm.logicalToTextOffsetInCellByPath?.(
+          start.sectionIndex, start.parentParaIndex!, cellPathJsonForPara(start, p), off,
+        );
+        return typeof converted === 'number' ? converted : off;
+      }
+      return !wasm.logicalToTextOffset ? off : wasm.logicalToTextOffset(start.sectionIndex, p, off);
+    };
     for (let p = first; p <= last; p++) {
       const cellPathJson = cell ? cellPathJsonForPara(start, p) : undefined;
-      const from = p === first ? start.charOffset : 0;
-      let to = end.charOffset;
+      const from = p === first ? toText(p, start.charOffset) : 0;
+      let to = p === last ? toText(p, end.charOffset) : 0;
       if (p !== last) {
         to = cellPathJson !== undefined
           ? wasm.getCellParagraphLengthByPath(start.sectionIndex, start.parentParaIndex!, cellPathJson)
@@ -1362,9 +1431,11 @@ export class ApplyCharFormatCommand implements EditCommand {
         applyFailures.push(error);
       }
     };
+    // [doogle] 본문도 묶어서 조판한다. 묶지 않으면 문단마다 구역 전체를 다시 짜서(O(문단²)),
+    // 25쪽 전체 선택 굵게가 2분 가까이 화면을 멈췄다. 코어의 본문 서식 꼬리는 배치 중 그 문단만
+    // 다시 조합하고 end_batch 에서 한 번 조판한다(rebuild_paragraph_deferred_in_batch).
     try {
-      if (cell) wasm.runInBatch(apply);
-      else apply();
+      wasm.runInBatch(apply);
     } catch (error) { applyFailures.push(error); }
     if (applyFailures.length > 0) {
       const failures: unknown[] = [];
@@ -1376,8 +1447,7 @@ export class ApplyCharFormatCommand implements EditCommand {
       };
       if (attempted.length > 0) {
         try {
-          if (cell) wasm.runInBatch(rollback);
-          else rollback();
+          wasm.runInBatch(rollback); // [doogle] 본문도 묶음 조판
         } catch (error) { failures.push(error); }
       }
       this.recoveryNeeded = failures.length > 0;
@@ -1425,8 +1495,7 @@ export class ApplyCharFormatCommand implements EditCommand {
       }
     };
     try {
-      if (isCell(this.start)) wasm.runInBatch(restore);
-      else restore();
+      wasm.runInBatch(restore); // [doogle] 본문도 묶음 조판(되돌리기·다시 하기가 문단 수 제곱으로 느렸다)
     } catch (error) { failures.push(error); }
     this.recoveryNeeded = failures.length > 0;
     if (this.recoveryNeeded) throw new CharFormatRecoveryError(failures);
@@ -1574,14 +1643,35 @@ export class MergeNextParagraphCommand implements EditCommand {
 
   execute(wasm: WasmBridge): DocumentPosition {
     const { sectionIndex: sec, paragraphIndex: para } = this.position;
-    this.removedParaMeta = JSON.parse(wasm.mergeParagraph(sec, para + 1)).removedParaMeta;
+    this.fragmentId = captureMergeFragment(wasm, sec, para);
+    try {
+      this.removedParaMeta = JSON.parse(wasm.mergeParagraph(sec, para + 1)).removedParaMeta;
+    } catch (error) {
+      this.discard(wasm);
+      throw error;
+    }
     return { ...this.position };
   }
 
   undo(wasm: WasmBridge): DocumentPosition {
     const { sectionIndex: sec, paragraphIndex: para, charOffset } = this.position;
-    wasm.splitParagraph(sec, para, charOffset, this.removedParaMeta);
+    if (this.fragmentId !== null) {
+      // [doogle] 두 문단을 조각으로 되살린다(MergeParagraphCommand 와 같은 이유)
+      wasm.restoreDeleteFragment(this.fragmentId);
+      this.fragmentId = null;
+    } else {
+      wasm.splitParagraph(sec, para, charOffset, this.removedParaMeta);
+    }
     return { ...this.position };
+  }
+
+  private fragmentId: number | null = null;
+
+  discard(wasm: WasmBridge): void {
+    if (this.fragmentId !== null) {
+      wasm.discardDeleteFragment(this.fragmentId);
+      this.fragmentId = null;
+    }
   }
 
   mergeWith(): null { return null; }

@@ -17,6 +17,8 @@ import {
 import { clearObjectEditingPage, summarizeObjectSelection } from './object-selection-page';
 import type { CellPathLike } from '@/core/types';
 import { showToast } from '@/ui/toast';
+import { explainCommandFailure } from '@/ui/command-failure-notice';
+import { imageBytesForDocument } from '@/core/image-for-document';
 
 type PictureObjectRef = {
   sec: number;
@@ -37,6 +39,24 @@ type PictureObjectRef = {
   missing?: boolean;
   pageIndex?: number;
 };
+
+/**
+ * [doogle] 화면에서 움직인 양(dPos)과 크기 변화(dSize) → 저장 오프셋의 변화량(모두 HWPUNIT).
+ *
+ * 개체 위치는 정렬에 따라 오프셋을 재는 기준점이 다르다(Rust `shape_layout` 의 배치 식):
+ *   왼쪽/위:    x = 기준 + 오프셋
+ *   가운데:     x = 기준 + (기준폭 - 폭)/2 + 오프셋
+ *   오른쪽/아래(바깥): x = 기준 + 기준폭 - 폭 - 오프셋
+ * 종전에는 정렬과 상관없이 오프셋에 화면 이동량을 그대로 더해, 오른쪽·아래 정렬 그림을 끌면 반대쪽으로 움직였고
+ * 크기를 바꾸면 반대쪽 모서리가 따라 움직였다.
+ */
+export function offsetDeltaForAlign(align: unknown, dPos: number, dSize = 0): number {
+  switch (align) {
+    case 'Center': return Math.round(dPos + dSize / 2);
+    case 'Right': case 'Bottom': case 'Outside': return -Math.round(dPos + dSize);
+    default: return Math.round(dPos);
+  }
+}
 
 function hasCellPath(ref: { cellPath?: CellPathLike } | null | undefined): ref is { cellPath: CellPathLike } {
   return Array.isArray(ref?.cellPath) && ref.cellPath.length > 0;
@@ -165,8 +185,9 @@ export function promptAssignPictureImage(this: any, ref: PictureObjectRef): void
     if (!file) return;
     let objectUrl = '';
     try {
-      const data = new Uint8Array(await file.arrayBuffer());
-      const ext = file.name.split('.').pop()?.toLowerCase() || 'png';
+      // [doogle] WebP 는 PNG 로 바꿔 담는다(core/image-for-document.ts)
+      const { data, ext } = await imageBytesForDocument(file, new Uint8Array(await file.arrayBuffer()),
+        file.name.split('.').pop()?.toLowerCase() || 'png');
       const img = new Image();
       objectUrl = URL.createObjectURL(file);
       await new Promise<void>((resolve, reject) => {
@@ -602,6 +623,21 @@ export function deleteObjectControl(this: any, ref: PictureObjectRef): void {
  * get/setObjectProperties 의 경로 분기를 그대로 탄다.
  */
 export function resizeSelectedPicture(this: any, key: ArrowKey): void {
+  if (!this.cursor.getSelectedPictureRef()) return;
+  // [doogle] 잇단 Shift+화살표(키 반복)는 한 프레임에 모아 한 번 적용한다(화살표 이동과 같은 규칙,
+  // input-handler-table.ts moveSelectedPicture). 크기를 바꿀 때마다 엔진이 구역 전체를 다시 조판해
+  // 64쪽 문서에서 한 번에 0.5초 넘게 걸렸고, 키를 누르고 있으면 그만큼 쌓여 멈췄다.
+  const batch = (this._pictureResizeKeys ??= { keys: [] as ArrowKey[], raf: 0 });
+  batch.keys.push(key);
+  if (batch.raf) return;
+  batch.raf = requestAnimationFrame(() => {
+    const keys = batch.keys.splice(0);
+    batch.raf = 0;
+    if (keys.length) applyArrowResize.call(this, keys);
+  });
+}
+
+function applyArrowResize(this: any, keys: ArrowKey[]): void {
   const refs = this.cursor.getSelectedPictureRefs();
   const ref = this.cursor.getSelectedPictureRef();
   if (!ref) return;
@@ -614,8 +650,25 @@ export function resizeSelectedPicture(this: any, key: ArrowKey): void {
     for (const r of targets) {
       const props = getObjectProperties.call(this, r);
       if (props.sizeProtect) continue;
-      const resized = computeArrowResize(key, props.width, props.height, step);
+      // 모은 키를 차례로 계산만 한다(문서는 아래에서 한 번 바꾼다)
+      let w = props.width;
+      let h = props.height;
+      for (const k of keys) {
+        const one = computeArrowResize(k, w, h, step);
+        if (one) { w = one.after.width; h = one.after.height; }
+      }
+      const resized = w === props.width && h === props.height
+        ? null
+        : { before: { width: props.width, height: props.height }, after: { width: w, height: h } };
       if (!resized) continue;
+      // [doogle] 가운데·오른쪽(아래) 정렬이면 크기만 바꿀 때 왼쪽 위 모서리가 밀린다 — 오프셋을 함께 맞춘다
+      // (손잡이 크기 조절과 같은 규칙, offsetDeltaForAlign).
+      const before = resized.before as Record<string, unknown>;
+      const after = resized.after as Record<string, unknown>;
+      const offH = offsetDeltaForAlign(props.horzAlign, 0, (after.width as number) - (before.width as number));
+      const offV = offsetDeltaForAlign(props.vertAlign, 0, (after.height as number) - (before.height as number));
+      if (!props.treatAsChar && offH !== 0) { before.horzOffset = props.horzOffset; after.horzOffset = props.horzOffset + offH; }
+      if (!props.treatAsChar && offV !== 0) { before.vertOffset = props.vertOffset; after.vertOffset = props.vertOffset + offV; }
       pending.push({
         r,
         target: {
@@ -782,6 +835,19 @@ function calcResizedBboxRotated(
   return { x: newCx - newW / 2, y: newCy - newH / 2, width: newW, height: newH };
 }
 
+/** [doogle] 크기 조절 중인 개체의 가로·세로 정렬(끌기 시작 때 한 번 읽어 둔다). */
+function resizeAlignOf(this: any, state: any): { h: unknown; v: unknown } {
+  if (!state.align) {
+    try {
+      const p = getObjectProperties.call(this, state.ref);
+      state.align = { h: p?.horzAlign, v: p?.vertAlign };
+    } catch {
+      state.align = { h: 'Left', v: 'Top' };
+    }
+  }
+  return state.align;
+}
+
 export function updatePictureResizeDrag(this: any, e: MouseEvent): void {
   if (!this.pictureResizeState || !this.pictureObjectRenderer) return;
   const zoom = this.viewportManager.getZoom();
@@ -806,6 +872,12 @@ export function updatePictureResizeDrag(this: any, e: MouseEvent): void {
     return;
   }
 
+  // [doogle] 끄는 도중 Esc → 취소(원래 크기 그대로)
+  bindDragEscape.call(this, state, () => this.pictureResizeState === state, () => {
+    this.cleanupPictureResizeDrag();
+    this.renderPictureObjectSelection();
+  });
+
   // 핸들은 고정, 예비 테두리만 갱신
   const rotAngle = (state.rotationAngle ?? 0) as number;
   const newBbox = state.multiRefs
@@ -819,69 +891,9 @@ export function updatePictureResizeDrag(this: any, e: MouseEvent): void {
     rotAngle,
   );
 
-  // 다중 선택: 드래그 중 실시간으로 개체 크기/위치 반영
-  if (state.multiRefs && state.multiRefs.length > 0) {
-    if (state.multiRefs.some((r: PictureObjectRef) => isObjectSizeProtected.call(this, r))) {
-      this.cleanupPictureResizeDrag();
-      this.renderPictureObjectSelection();
-      return;
-    }
-    const scaleX = newBbox.width / state.bbox.w;
-    const scaleY = newBbox.height / state.bbox.h;
-    const origX = state.bbox.x;
-    const origY = state.bbox.y;
-    const newOrigX = newBbox.x;
-    const newOrigY = newBbox.y;
-    const PX2HWP = PX_TO_HWP;
-    const isCorner = ['nw', 'ne', 'sw', 'se'].includes(state.dir);
-    try {
-      for (const r of state.multiRefs) {
-        const relX = r.bboxX - origX;
-        const relY = r.bboxY - origY;
-        // 코너: 자유 리사이즈 (scaleX, scaleY 독립 반영), 측면: 해당 축만
-        const sx = (isCorner || state.dir === 'e' || state.dir === 'w') ? scaleX : 1;
-        const sy = (isCorner || state.dir === 'n' || state.dir === 's') ? scaleY : 1;
-        const newPx = newOrigX + relX * scaleX;
-        const newPy = newOrigY + relY * scaleY;
-        const deltaH = Math.round((newPx - r.bboxX) * PX2HWP);
-        const deltaV = Math.round((newPy - r.bboxY) * PX2HWP);
-        const newW = Math.max(Math.round(r.origWidth * sx), MIN_SIZE_HWP);
-        const newH = Math.max(Math.round(r.origHeight * sy), MIN_SIZE_HWP);
-        const updated: Record<string, unknown> = { width: newW, height: newH };
-        if (deltaH !== 0) updated['horzOffset'] = r.origHorzOffset + deltaH;
-        if (deltaV !== 0) updated['vertOffset'] = r.origVertOffset + deltaV;
-        setObjectProperties.call(this, r, updated);
-      }
-      this.eventBus.emit('document-changed');
-    } catch { /* ignore */ }
-  }
-
-  // 단일 선택 (그룹/shape/image 등): 드래그 중 실시간 크기/위치 반영
-  if (!state.multiRefs && state.ref.type !== 'line') {
-    const rotatedFrame = usesRotatedPictureFrame(state, rotAngle);
-    const resizedFrame = frameFromActualPictureBbox(newBbox, rotAngle, rotatedFrame);
-    const originalFrame = originalFrameTopLeftFromState(state, rotatedFrame);
-    const newW = resizedFrame.width;
-    const newH = resizedFrame.height;
-    // offset 은 페이지 절대값이 아니라 "저장 offset + 페이지좌표 델타"로 적용한다.
-    // (중첩 picture 의 offset 은 컨테이너 상대 — 페이지 절대값이면 라이브 드래그 중
-    //  이미지가 예비 테두리에서 벗어나 어긋난다. finishPictureResizeDrag 와 동일 방식.)
-    const newHorzOffset = Math.round(resizedFrame.frameX * PX_TO_HWP);
-    const newVertOffset = Math.round(resizedFrame.frameY * PX_TO_HWP);
-    const origHorzOffset = Math.round(originalFrame.frameX * PX_TO_HWP);
-    const origVertOffset = Math.round(originalFrame.frameY * PX_TO_HWP);
-    const beforeHorzOffset = state.origHorzOffset ?? origHorzOffset;
-    const beforeVertOffset = state.origVertOffset ?? origVertOffset;
-    try {
-      setObjectProperties.call(this, state.ref, {
-        width: newW,
-        height: newH,
-        horzOffset: beforeHorzOffset + (newHorzOffset - origHorzOffset),
-        vertOffset: beforeVertOffset + (newVertOffset - origVertOffset),
-      });
-      this.eventBus.emit('document-changed');
-    } catch { /* ignore */ }
-  }
+  // [doogle] 끄는 동안에는 점선 예비 테두리만 바꾸고 문서는 놓을 때(finishPictureResizeDrag) 한 번 바꾼다.
+  // 종전에는 마우스가 움직일 때마다 크기·위치를 문서에 적용했고, 엔진이 그때마다 문서 전체를 다시 쪽
+  // 나누어 여러 쪽 문서에서 한 번에 1초 넘게 걸렸다(끌기 멈춤). 한컴도 놓기 전에는 테두리만 보인다.
 }
 
 export function finishPictureResizeDrag(this: any, e: MouseEvent): void {
@@ -938,12 +950,15 @@ export function finishPictureResizeDrag(this: any, e: MouseEvent): void {
         const newH = Math.max(Math.round(r.origHeight * sy), MIN_SIZE_HWP);
         const updated: Record<string, unknown> = { width: newW, height: newH };
         const before: Record<string, unknown> = { width: r.origWidth, height: r.origHeight };
-        if (deltaH !== 0) {
-          updated['horzOffset'] = r.origHorzOffset + deltaH;
+        const align = resizeAlignOf.call(this, r);
+        const offH = offsetDeltaForAlign(align.h, deltaH, newW - r.origWidth);
+        const offV = offsetDeltaForAlign(align.v, deltaV, newH - r.origHeight);
+        if (offH !== 0) {
+          updated['horzOffset'] = r.origHorzOffset + offH;
           before['horzOffset'] = r.origHorzOffset;
         }
-        if (deltaV !== 0) {
-          updated['vertOffset'] = r.origVertOffset + deltaV;
+        if (offV !== 0) {
+          updated['vertOffset'] = r.origVertOffset + offV;
           before['vertOffset'] = r.origVertOffset;
         }
         const changed = Object.keys(updated).some(key => updated[key] !== before[key]);
@@ -993,8 +1008,10 @@ export function finishPictureResizeDrag(this: any, e: MouseEvent): void {
     // offset 은 페이지 절대값이 아니라 "저장된 offset + 페이지좌표 델타"로 적용한다.
     // (글상자/셀 중첩 picture 는 offset 이 컨테이너 상대라, 페이지 절대값을 쓰면 밖으로 튕김.
     //  다중 선택 리사이즈 경로와 동일한 델타 방식 — 본문 그림은 before≈orig 이므로 동작 불변.)
-    const deltaHorz = newHorzOffset - origHorzOffset;
-    const deltaVert = newVertOffset - origVertOffset;
+    // [doogle] 정렬(가운데·오른쪽·아래)에 따라 오프셋 기준점이 다르다 — offsetDeltaForAlign.
+    const align = resizeAlignOf.call(this, state);
+    const deltaHorz = offsetDeltaForAlign(align.h, newHorzOffset - origHorzOffset, newW - state.origWidth);
+    const deltaVert = offsetDeltaForAlign(align.v, newVertOffset - origVertOffset, newH - state.origHeight);
     if (deltaHorz !== 0) {
       updated['horzOffset'] = beforeHorzOffset + deltaHorz;
       before['horzOffset'] = beforeHorzOffset;
@@ -1056,6 +1073,7 @@ export function calcResizedBbox(this: any, e: MouseEvent, zoom: number): { x: nu
 }
 
 export function cleanupPictureResizeDrag(this: any): void {
+  if (this.pictureResizeState?.escHandler) document.removeEventListener('keydown', this.pictureResizeState.escHandler, true);
   const journal = this.pictureResizeState?.resizeTransformJournal;
   if (journal) {
     this.pictureResizeState.resizeTransformJournal = null;
@@ -1072,7 +1090,7 @@ export function cleanupPictureResizeDrag(this: any): void {
   this.pictureObjectRenderer?.clearDragPreview();
 }
 
-export function updatePictureMoveDrag(this: any, e: MouseEvent): void {
+export function updatePictureMoveDrag(this: any, e: MouseEvent, fromAutoScroll = false): void {
   if (!this.pictureMoveState) return;
   const zoom = this.viewportManager.getZoom();
   const sc = this.container.querySelector('#scroll-content');
@@ -1083,6 +1101,17 @@ export function updatePictureMoveDrag(this: any, e: MouseEvent): void {
   // 이동량은 끌기를 시작한 쪽의 좌표로 잰다. 마우스가 있는 쪽의 좌표로 재면 쪽 경계를
   // 넘는 순간 원점이 바뀌어 그림이 한 쪽 높이만큼 튄다. 놓은 쪽과 그 쪽 안 위치는 따로 둔다.
   const state = this.pictureMoveState;
+  // [doogle] 끄는 도중 Esc → 끌기 취소(한컴). 끄는 동안 문서를 바꾸지 않으므로 예비 테두리만 지우면 된다.
+  if (!state.escHandler) {
+    state.escHandler = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape' || this.pictureMoveState !== state) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      cancelPictureMoveDrag.call(this);
+    };
+    document.addEventListener('keydown', state.escHandler, true);
+  }
+  if (!fromAutoScroll) pictureMoveAutoScroll.call(this, state, e);
   const pi = this.virtualScroll.getPageAtPoint(cx, cy);
   const px = (cx - this.virtualScroll.getPageLeftResolved(state.pageIndex, sc.clientWidth)) / zoom;
   const py = (cy - this.virtualScroll.getPageOffset(state.pageIndex)) / zoom;
@@ -1090,56 +1119,173 @@ export function updatePictureMoveDrag(this: any, e: MouseEvent): void {
   state.dropX = (cx - this.virtualScroll.getPageLeftResolved(pi, sc.clientWidth)) / zoom;
   state.dropY = (cy - this.virtualScroll.getPageOffset(pi)) / zoom;
 
-  const deltaXpx = px - this.pictureMoveState.lastPageX;
-  const deltaYpx = py - this.pictureMoveState.lastPageY;
-  const deltaH = Math.round(deltaXpx * 75); // 1 page px = 75 HWPUNIT
-  const deltaV = Math.round(deltaYpx * 75);
-
-  if (deltaH === 0 && deltaV === 0) return;
-
+  // [doogle] 끄는 동안에는 문서를 바꾸지 않고 점선 예비 테두리만 옮긴다(한컴과 같다). 놓을 때 한 번만 적용한다.
+  // 종전에는 마우스가 움직일 때마다 setPictureProperties 를 불렀는데, 엔진이 그때마다 문서 전체를 다시
+  // 쪽 나누고(paginate) 캔버스 글자 폭 요청을 모아 69쪽 문서에서 한 번에 약 1.1초씩 걸렸다 — 끌기가 멈춘다.
+  const totalH = Math.round((px - state.startPageX) * 75); // 1 page px = 75 HWPUNIT
+  const totalV = Math.round((py - state.startPageY) * 75);
+  if (totalH === state.totalDeltaH && totalV === state.totalDeltaV) return;
+  state.totalDeltaH = totalH;
+  state.totalDeltaV = totalV;
+  state.lastPageX = px;
+  state.lastPageY = py;
   try {
-    // 다중 선택: 모든 개체를 동일 delta로 이동
-    const targets = this.pictureMoveState.multiRefs || [this.pictureMoveState.ref];
-    for (const ref of targets) {
-      const props = getObjectProperties.call(this, ref);
-      setObjectProperties.call(this, ref, {
-        horzOffset: props.horzOffset + deltaH,
-        vertOffset: props.vertOffset + deltaV,
-      });
-    }
-    this.pictureMoveState.lastPageX = px;
-    this.pictureMoveState.lastPageY = py;
-    this.pictureMoveState.totalDeltaH += deltaH;
-    this.pictureMoveState.totalDeltaV += deltaV;
-    // 연결선 자동 추적
-    try { this.wasm.updateConnectorsInSection(targets[0].sec); } catch { /* ignore */ }
-    this.eventBus.emit('document-changed');
-    this.renderPictureObjectSelection();
+    state.previewBox ??= movePreviewBox.call(this, state);
+    const box = state.previewBox;
+    if (!box || !this.pictureObjectRenderer) return;
+    this.pictureObjectRenderer.renderDragPreview(
+      { pageIndex: box.pageIndex, x: box.x + totalH / 75, y: box.y + totalV / 75, width: box.w, height: box.h },
+      zoom,
+      box.rotation,
+    );
   } catch (err) {
-    console.warn('[InputHandler] 개체 이동 드래그 실패:', err);
+    console.warn('[InputHandler] 개체 이동 예비 테두리 실패:', err);
   }
+}
+
+/** [doogle] 끄는 중 화면 가장자리(보이는 문서 영역 위·아래 40px)에 오면 그쪽으로 스크롤한다 — 다른 쪽으로 옮기기. */
+const PICTURE_DRAG_SCROLL_EDGE = 40;
+
+function pictureDragScrollDelta(this: any, clientY: number): number {
+  const c = this.container as HTMLElement;
+  const r = c.getBoundingClientRect();
+  const cs = getComputedStyle(c);
+  // 유리 리본에서는 스크롤 영역이 리본·상태 표시줄 밑까지 깔려 있다 — 안쪽 여백을 뺀 보이는 띠로 잰다.
+  const top = r.top + (parseFloat(cs.paddingTop) || 0);
+  const bottom = r.bottom - (parseFloat(cs.paddingBottom) || 0);
+  if (clientY < top + PICTURE_DRAG_SCROLL_EDGE) return -Math.min(40, Math.ceil((top + PICTURE_DRAG_SCROLL_EDGE - clientY) / 2) + 4);
+  if (clientY > bottom - PICTURE_DRAG_SCROLL_EDGE) return Math.min(40, Math.ceil((clientY - bottom + PICTURE_DRAG_SCROLL_EDGE) / 2) + 4);
+  return 0;
+}
+
+function pictureMoveAutoScroll(this: any, state: any, e: MouseEvent): void {
+  state.lastEvent = e;
+  if (pictureDragScrollDelta.call(this, e.clientY) === 0 || state.autoScrollRaf) return;
+  const step = () => {
+    state.autoScrollRaf = 0;
+    if (this.pictureMoveState !== state) return;
+    const ev = state.lastEvent as MouseEvent;
+    const dy = pictureDragScrollDelta.call(this, ev.clientY);
+    if (dy === 0) return;
+    const c = this.container as HTMLElement;
+    const before = c.scrollTop;
+    c.scrollTop = before + dy;
+    if (c.scrollTop === before) return;
+    updatePictureMoveDrag.call(this, ev, true);
+    state.autoScrollRaf = requestAnimationFrame(step);
+  };
+  state.autoScrollRaf = requestAnimationFrame(step);
+}
+
+/** [doogle] 끄는 도중 Esc 로 취소하는 처리기를 한 번만 단다(크기 조절·회전 끌기용). */
+function bindDragEscape(this: any, state: any, isCurrent: () => boolean, cancel: () => void): void {
+  if (state.escHandler) return;
+  state.escHandler = (ev: KeyboardEvent) => {
+    if (ev.key !== 'Escape' || !isCurrent()) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    document.removeEventListener('keydown', state.escHandler, true);
+    cancel();
+  };
+  document.addEventListener('keydown', state.escHandler, true);
+}
+
+function endPictureMoveDragListeners(state: any): void {
+  if (state?.escHandler) document.removeEventListener('keydown', state.escHandler, true);
+  if (state?.autoScrollRaf) cancelAnimationFrame(state.autoScrollRaf);
+  if (state) state.autoScrollRaf = 0;
+}
+
+/** [doogle] 끌기 취소 — 문서는 그대로, 예비 테두리만 지운다. 뒤따르는 mouseup 은 상태가 없어 아무 일도 안 한다. */
+function cancelPictureMoveDrag(this: any): void {
+  endPictureMoveDragListeners(this.pictureMoveState);
+  this.pictureObjectRenderer?.clearDragPreview();
+  this.isPictureMoveDragging = false;
+  this.pictureMoveState = null;
+  this.container.style.cursor = '';
+  if (this.dragRafId) {
+    cancelAnimationFrame(this.dragRafId);
+    this.dragRafId = 0;
+  }
+  this.renderPictureObjectSelection();
+}
+
+/** [doogle] 끌기 예비 테두리의 출발 상자 — 단일 선택은 그 개체, 여러 개면 합친 상자. */
+function movePreviewBox(this: any, state: any): { pageIndex: number; x: number; y: number; w: number; h: number; rotation: number } | null {
+  const refs = state.multiRefs || [state.ref];
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity, pageIndex = state.pageIndex;
+  for (const r of refs) {
+    const b = findPictureBbox.call(this, r);
+    if (!b) continue;
+    pageIndex = b.pageIndex;
+    minX = Math.min(minX, b.x); minY = Math.min(minY, b.y);
+    maxX = Math.max(maxX, b.x + b.w); maxY = Math.max(maxY, b.y + b.h);
+  }
+  if (minX === Infinity) return null;
+  // 배치 상자(findPictureBbox)는 이미 화면에 놓인 축 정렬 상자다 — 회전 없이 그대로 옮겨 그린다.
+  return { pageIndex, x: minX, y: minY, w: maxX - minX, h: maxY - minY, rotation: 0 };
 }
 
 export function finishPictureMoveDrag(this: any): void {
   if (this.pictureMoveState) {
     const { totalDeltaH, totalDeltaV, multiRefs } = this.pictureMoveState;
+    endPictureMoveDragListeners(this.pictureMoveState);
+    this.pictureObjectRenderer?.clearDragPreview();
     if ((totalDeltaH !== 0 || totalDeltaV !== 0) && relocatePictureToDropPage.call(this, this.pictureMoveState)) {
       // 놓은 쪽의 문단으로 옮겨 붙였다 (되돌리기 기록 포함).
     } else if (totalDeltaH !== 0 || totalDeltaV !== 0) {
       const targets = multiRefs || [{ ...this.pictureMoveState.ref, origHorzOffset: this.pictureMoveState.origHorzOffset, origVertOffset: this.pictureMoveState.origVertOffset }];
+      // [doogle] 끄는 동안은 예비 테두리만 옮겼다 — 놓을 때 한 번 적용한다(정렬에 맞춘 오프셋 부호).
+      try {
+        for (const r of targets) {
+          const p = getObjectProperties.call(this, r);
+          setObjectProperties.call(this, r, {
+            horzOffset: r.origHorzOffset + offsetDeltaForAlign(p.horzAlign, totalDeltaH),
+            vertOffset: r.origVertOffset + offsetDeltaForAlign(p.vertAlign, totalDeltaV),
+          });
+        }
+        try { this.wasm.updateConnectorsInSection(targets[0].sec); } catch { /* ignore */ }
+      } catch (err) {
+        console.warn('[InputHandler] 개체 이동 적용 실패:', err);
+        // [doogle] 끌어 놓았는데 개체가 제자리로 돌아가면 사용자에겐 "이동이 안 된다"로만 보인다 — 이유를 알린다
+        explainCommandFailure('개체 옮기기', err);
+      }
       for (const r of targets) {
         const CmdClass = (r.type === 'shape' || r.type === 'line' || r.type === 'group' || r.type === 'ole') ? MoveShapeCommand : MovePictureCommand;
+        // [doogle] 기록할 이동량은 화면 이동량이 아니라 실제 오프셋 변화다 — 정렬(오른쪽·아래)에 따라 부호가 다르다.
+        let dH = totalDeltaH;
+        let dV = totalDeltaV;
+        try {
+          const now = getObjectProperties.call(this, r);
+          dH = now.horzOffset - r.origHorzOffset;
+          dV = now.vertOffset - r.origVertOffset;
+        } catch { /* 조회 실패 시 화면 이동량으로 기록 */ }
         this.executeOperation({
           kind: 'record',
           command: new CmdClass(
             r.sec, r.ppi, r.ci,
-            totalDeltaH, totalDeltaV,
+            dH, dV,
             r.origHorzOffset, r.origVertOffset,
             r.cellPath,
           ),
           meta: { domain: 'object', refresh: 'none', dirtyScope: 'object' },
         });
       }
+      this.eventBus.emit('document-changed');
+      this.renderPictureObjectSelection();
+    } else if (this.pictureMoveState.textEditHit) {
+      // [doogle] 골라 둔 글상자 안쪽을 끌지 않고 눌렀다 놓음 → 그 자리로 글 편집 진입(한컴). input-handler-mouse 의
+      // "글상자 객체 선택 중 내부 클릭" 분기와 같은 순서다.
+      const hit = this.pictureMoveState.textEditHit;
+      this.cursor.exitPictureObjectSelection();
+      this.pictureObjectRenderer?.clear();
+      this.eventBus.emit('picture-object-selection-changed', false);
+      this.cursor.clearSelection();
+      this.cursor.moveToHit(hit);
+      this.cursor.resetPreferredX();
+      this.active = true;
+      this.updateCaret();
+      this.textarea.focus();
     }
   }
   this.isPictureMoveDragging = false;
@@ -1195,8 +1341,8 @@ function relocatePictureToDropPage(this: any, state: any): boolean {
       if (now) {
         const props = getObjectProperties.call(this, moved);
         setObjectProperties.call(this, moved, {
-          horzOffset: Math.round(props.horzOffset + (target.x - now.x) * 75),
-          vertOffset: Math.round(props.vertOffset + (target.y - now.y) * 75),
+          horzOffset: props.horzOffset + offsetDeltaForAlign(props.horzAlign, (target.x - now.x) * 75),
+          vertOffset: props.vertOffset + offsetDeltaForAlign(props.vertAlign, (target.y - now.y) * 75),
         });
       }
       return this.cursor.getPosition();
@@ -1254,12 +1400,33 @@ export function updatePictureRotateDrag(this: any, e: MouseEvent): void {
   newAngle = ((newAngle % 360) + 360) % 360;
   if (newAngle > 180) newAngle -= 360;
 
+  // [doogle] 끄는 동안에는 돌린 점선 예비 테두리만 그리고, 문서는 놓을 때 한 번 바꾼다(이동·크기 조절과 같은
+  // 이유 — 프레임마다 문서에 적용하면 엔진이 문서 전체를 다시 쪽 나눠 여러 쪽 문서에서 끌기가 멈춘다).
+  s.pendingAngle = Math.round(newAngle);
+  // [doogle] 끄는 도중 Esc → 취소(원래 각도 그대로)
+  bindDragEscape.call(this, s, () => this.pictureRotateState === s, () => {
+    this.pictureObjectRenderer?.clearDragPreview();
+    this.isPictureRotateDragging = false;
+    this.pictureRotateState = null;
+    this.container.style.cursor = '';
+    this.renderPictureObjectSelection();
+  });
   try {
-    setObjectProperties.call(this, s.ref, { rotationAngle: Math.round(newAngle) });
-    this.eventBus.emit('document-changed');
-    // 드래그 중에는 핸들 고정 — renderPictureObjectSelection 호출 안 함
+    s.previewBox ??= findPictureBbox.call(this, s.ref);
+    const b = s.previewBox;
+    if (b && this.pictureObjectRenderer) {
+      // 배치 상자는 지금 각도로 돌린 외접 상자다 — 그 가운데에 회전 전 크기의 테두리를 새 각도로 그린다.
+      const p = getObjectProperties.call(this, s.ref);
+      const w = (p.width ?? 0) / PX_TO_HWP || b.w;
+      const h = (p.height ?? 0) / PX_TO_HWP || b.h;
+      this.pictureObjectRenderer.renderDragPreview(
+        { pageIndex: b.pageIndex, x: b.x + b.w / 2 - w / 2, y: b.y + b.h / 2 - h / 2, width: w, height: h },
+        this.viewportManager.getZoom(),
+        s.pendingAngle,
+      );
+    }
   } catch (err) {
-    console.warn('[InputHandler] 개체 회전 드래그 실패:', err);
+    console.warn('[InputHandler] 개체 회전 예비 테두리 실패:', err);
   }
 }
 
@@ -1269,8 +1436,15 @@ export function finishPictureRotateDrag(this: any, _e: MouseEvent): void {
   // 미기록이면 undo 불가·redo 미무효화·스냅샷 undo 동반 파괴. finishPictureResizeDrag 와
   // 동형으로 kind:'record' 로 사후 기록한다(origAngle 은 드래그 시작 시 캡처됨).
   const state = this.pictureRotateState;
+  this.pictureObjectRenderer?.clearDragPreview();
+  if (state?.escHandler) document.removeEventListener('keydown', state.escHandler, true);
   if (state) {
     try {
+      // [doogle] 끄는 동안은 예비 테두리만 돌렸다 — 놓을 때 한 번 적용한다.
+      if (state.pendingAngle !== undefined && state.pendingAngle !== Math.round(state.origAngle)) {
+        setObjectProperties.call(this, state.ref, { rotationAngle: state.pendingAngle });
+        this.eventBus.emit('document-changed');
+      }
       const props = getObjectProperties.call(this, state.ref);
       const finalAngle = Math.round((props?.rotationAngle as number) ?? state.origAngle);
       const record = computeRotationRecord(state.origAngle, finalAngle);

@@ -19,6 +19,7 @@
  * DOCUMENT_WRITER_BUSY 로 거절한다(rhwp-x claimDocumentWrite 와 같은 규칙).
  */
 import { Engine } from './engine-adapter.ts';
+import { remapCaretAfterEdit } from './caret.ts';
 import {
   DoogleToolError, type DoogleAgentDeps, type FormatDiff, type PendingApi, type PendingChangeEvent, type PendingChangeSet,
   type PendingChangeTarget,
@@ -200,9 +201,7 @@ export class PendingStaging implements PendingApi {
     }
     const revBefore = this.hooks.revision();
     try {
-      this.deps.transaction('doogle:reject-staged-edits', (doc) => {
-        new Engine(doc).restoreSnapshot(baseline);
-      });
+      this.restoreIn('doogle:reject-staged-edits', baseline);
     } catch (error) {
       // 스냅샷이 축출됐거나 편집 모드가 거절했다 — 대기 목록은 그대로 둔다(사용자가 undo 로 되돌릴 수 있다).
       throw new DoogleToolError(
@@ -255,9 +254,7 @@ export class PendingStaging implements PendingApi {
     this.noteUserEdits();
     const revBefore = this.hooks.revision();
     try {
-      this.deps.transaction('doogle:reject-staged-edit', (doc) => {
-        new Engine(doc).restoreSnapshot(snapshot);
-      });
+      this.restoreIn('doogle:reject-staged-edit', snapshot);
     } catch (error) {
       throw new DoogleToolError(
         'STAGING_REJECT_FAILED',
@@ -360,9 +357,7 @@ export class PendingStaging implements PendingApi {
     if (!info || !point) return { reverted: 0 };
     const revBefore = this.hooks.revision();
     try {
-      this.deps.transaction('doogle:revert-accepted-edits', (doc) => {
-        new Engine(doc).restoreSnapshot(point.snapshot);
-      });
+      this.restoreIn('doogle:revert-accepted-edits', point.snapshot);
     } catch (error) {
       throw new DoogleToolError(
         'STAGING_REJECT_FAILED',
@@ -378,6 +373,27 @@ export class PendingStaging implements PendingApi {
     });
     this.emit({ kind: 'reverted', threadId: info.threadId, changeSets: [] });
     return { reverted: info.count };
+  }
+
+  /**
+   * 스냅샷으로 복원하는 transaction — 복원이 실패해도(스냅샷이 축출됨 등) transaction 안에서 던지지 않고
+   * tx.noChange() 로 "무변경"으로 끝낸 뒤 밖에서 던진다. 안에서 던지면 studio 의 명령 실패 복구를 타고,
+   * 그 확인이 어긋나면 문서 편집이 통째로 잠긴다(restoreSnapshot 은 실패하면 문서를 건드리지 않는다).
+   */
+  private restoreIn(label: string, snapshot: number): void {
+    let failure: unknown = null;
+    this.deps.transaction(label, (doc, tx) => {
+      try {
+        const engine = new Engine(doc);
+        engine.restoreSnapshot(snapshot);
+        tx?.remapCaret?.((pos) => remapCaretAfterEdit(engine, pos, []));
+      } catch (error) {
+        if (!tx) throw error;
+        tx.noChange();
+        failure = error ?? new Error('restoreSnapshot failed');
+      }
+    });
+    if (failure !== null) throw failure;
   }
 
   onChange(cb: (e: PendingChangeEvent) => void): () => void {

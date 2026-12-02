@@ -563,7 +563,8 @@ const FAILURE_TEXT: Record<string, string> = {
   NOT_IMPLEMENTED: '아직 지원하지 않는 작업입니다.',
   NO_DOCUMENT: '열린 문서가 없습니다.',
   BATCH_FAILED: '일부 항목이 실패해 이 묶음은 하나도 적용하지 않았습니다.',
-  EDITOR_BLOCKED: '편집기가 되돌리기를 확인하지 못해 편집을 멈췄습니다. 실행 취소(Ctrl+Z)하거나 문서를 다시 여세요.',
+  // 막힌 문서에서는 실행 취소(Ctrl+Z)도 거절된다 — 문서 위 막힘 알림(doogle/shell/edit-blocked.ts)의 길을 안내한다
+  EDITOR_BLOCKED: '편집 명령 하나가 실패해 문서를 지키려고 편집을 멈췄습니다. 문서 위 알림에서 저장하거나 "다시 불러오기"를 누르면 이어서 편집할 수 있습니다.',
   TIMEOUT: '시간 안에 끝나지 않았습니다.',
 };
 

@@ -3,6 +3,7 @@
 
 import { hyperlinkAtPointer, hoverHyperlink, rememberHyperlinkClick, followHyperlinkClick } from './input-handler-hyperlink';
 import type { ContextMenuItem } from '@/ui/context-menu';
+import type { DocumentPosition } from '@/core/types';
 import { chartTargetFromSelection, matchChartRef } from '@/core/chart-data-target';
 import * as _connector from './input-handler-connector';
 import { MoveLineEndpointCommand, SetZOrderCommand } from './command';
@@ -10,6 +11,15 @@ import { computeLineEndpointRecord } from './object-drag-record';
 import { emitHeaderFooterModeChanged } from './header-footer-mode';
 import { cacheTableCellBboxes, ensureTableCellBboxCache } from './table-bbox-cache';
 import { shouldStartPersistentTableResize } from './table-resize-updates';
+
+/**
+ * [doogle] 요소의 실제 clientWidth/clientHeight — 요소 자체에 덮어쓴 값(유리 리본의 "보이는 크기")을 건너뛰고
+ * Element.prototype 의 원래 getter 로 잰다.
+ */
+function elementClientSize(el: HTMLElement, key: 'clientWidth' | 'clientHeight'): number {
+  const getter = Object.getOwnPropertyDescriptor(Element.prototype, key)?.get;
+  return getter ? (getter.call(el) as number) : el[key];
+}
 
 function protectedCellKey(hit: any): string | null {
   if (!hit || hit.isTextBox) return null;
@@ -302,6 +312,14 @@ export function onClick(this: any, e: MouseEvent): void {
     return;
   }
 
+  // [doogle] 세 번 누르기 → 문단 선택(한컴). 두 번째 누르기가 이미 캐럿을 그 자리에 두었다
+  // (브라우저는 같은 자리를 잇달아 누를 때만 detail 을 올린다).
+  if (e.detail === 3 && e.button === 0 && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey
+    && selectTextUnitAtCursor.call(this, 'paragraph')) {
+    e.preventDefault();
+    return;
+  }
+
   // 연결선 드로잉 모드: 연결점 클릭으로 시작/끝
   if (this.connectorDrawingMode && e.button === 0) {
     const target = e.target as HTMLElement;
@@ -402,7 +420,12 @@ export function onClick(this: any, e: MouseEvent): void {
   const containerRect = this.container.getBoundingClientRect();
   const localX = e.clientX - containerRect.left;
   const localY = e.clientY - containerRect.top;
-  if (localX >= this.container.clientWidth || localY >= this.container.clientHeight) {
+  // [doogle] 유리 리본(doogle/workspace/glass.ts)은 이 요소의 clientHeight·clientWidth 를 리본·상태 표시줄에
+  // 가린 만큼 줄인 "보이는 크기"로 바꿔 내놓는다. 스크롤바 자리는 요소의 실제 상자로 재야 한다 — 줄인 값과
+  // 견주면 보이는 문서 영역 아래쪽 약 200px 의 누르기가 모두 "스크롤바 누르기"로 무시된다(그림 고르기·끌기 불가).
+  const boxW = elementClientSize(this.container, 'clientWidth');
+  const boxH = elementClientSize(this.container, 'clientHeight');
+  if (localX >= this.container.clientLeft + boxW || localY >= this.container.clientTop + boxH) {
     return;
   }
 
@@ -689,15 +712,34 @@ export function onClick(this: any, e: MouseEvent): void {
             const pl = this.virtualScroll.getPageLeftResolved(pi, sc.clientWidth);
             const px = (cx - pl) / zoom;
             const py = (cy - po) / zoom;
-            if (!e.shiftKey && pi === picBbox.pageIndex &&
+            // [doogle] 고른 개체 위에 다른 개체(고른 글상자 안의 그림 등)가 눌렸으면 고른 개체를 끌지 않고 아래에서
+            // 그 개체를 고르게 한다. 종전에는 글상자를 고른 채 그 안의 그림을 누르면 글상자만 끌기 시작했다.
+            const topHit = this.findPictureAtClick(pi, px, py);
+            const hitsOther = !!topHit && (topHit.type !== ref.type || topHit.sec !== ref.sec ||
+              topHit.ppi !== ref.ppi || topHit.ci !== ref.ci ||
+              (topHit.cellPath?.length ?? 0) !== (ref.cellPath?.length ?? 0));
+            if (!e.shiftKey && !hitsOther && pi === picBbox.pageIndex &&
                 px >= picBbox.x && px <= picBbox.x + picBbox.w &&
                 py >= picBbox.y && py <= picBbox.y + picBbox.h) {
               try {
                 const props = this.getObjectProperties(ref);
                 if (!props.treatAsChar) {
                   e.preventDefault();
+                  // [doogle] 골라 둔 글상자의 안쪽(글 자리)을 눌렀으면 기억해 둔다 — 끌지 않고 놓으면 그 자리로 글 편집에
+                  // 들어간다(한컴: 고른 글상자 안을 다시 누르면 글 편집). 종전에는 끌기 시작으로만 처리돼 선택이 남고,
+                  // 이어 친 글자가 본문 캐럿 자리로 갔다. 끌면 종전처럼 옮긴다(finishPictureMoveDrag).
+                  let textEditHit: any = null;
+                  if (ref.type === 'shape' && !ref.cellPath && !ref.headerFooter
+                      && !this.isShapeBorderClickByRef(px, py, ref.sec, ref.ppi, ref.ci)) {
+                    try {
+                      const h = this.hitTestFromEvent(e);
+                      if (h?.isTextBox && h.sectionIndex === ref.sec && h.parentParaIndex === ref.ppi
+                          && h.controlIndex === ref.ci) textEditHit = h;
+                    } catch { /* 글 자리 판별 실패 — 끌기만 */ }
+                  }
                   this.isPictureMoveDragging = true;
                   this.pictureMoveState = {
+                    textEditHit,
                     ref: { sec: ref.sec, ppi: ref.ppi, ci: ref.ci, type: ref.type, cellPath: ref.cellPath, headerFooter: ref.headerFooter },
                     origHorzOffset: props.horzOffset,
                     origVertOffset: props.vertOffset,
@@ -1434,6 +1476,12 @@ export function onDblClick(this: any, e: MouseEvent): void {
       this.promptAssignPictureImage(ref);
       return;
     }
+    // [doogle] 그림 두 번 누르기 → 개체 속성(한컴). 종전에는 아무 일도 없었다.
+    if (ref && ref.type === 'image') {
+      e.preventDefault();
+      this.eventBus.emit('picture-props-request');
+      return;
+    }
     // 수식 객체 → 수식 편집 대화상자
     if (ref && ref.type === 'equation') {
       e.preventDefault();
@@ -1479,6 +1527,12 @@ export function onDblClick(this: any, e: MouseEvent): void {
           // Unresolvable/repeated drawing is not a body TextBox editing target.
         }
       }
+      // [doogle] 글 자리가 아닌 도형(글상자 아닌 사각형·타원 등) 두 번 누르기 → 개체 속성(한컴).
+      // 종전에는 선택만 풀려 아무 일도 없었다. 선택은 그대로 두고 속성 창을 연다.
+      if (!canEnter && !hit?.isTextBox) {
+        this.eventBus.emit('picture-props-request');
+        return;
+      }
       this.cursor.exitPictureObjectSelection();
       this.pictureObjectRenderer?.clear();
       this.eventBus.emit('picture-object-selection-changed', false);
@@ -1491,7 +1545,71 @@ export function onDblClick(this: any, e: MouseEvent): void {
       this.textarea.focus();
       return;
     }
+    // [doogle] 선 두 번 누르기 → 개체 속성(한컴). 묶음 개체는 속성 창 지원을 확인하지 못해 종전대로 둔다.
+    if (ref && ref.type === 'line') {
+      e.preventDefault();
+      this.eventBus.emit('picture-props-request');
+      return;
+    }
   }
+
+  // [doogle] 글자 위 두 번 누르기 → 낱말 선택(한컴). 종전에는 아무 일도 없었다.
+  if (e.button === 0 && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (selectTextUnitAtCursor.call(this, 'word')) e.preventDefault();
+  }
+}
+
+/** [doogle] 공백·탭·줄 나눔·개체 자리는 낱말을 가른다. */
+function isWordBreakChar(ch: string): boolean {
+  return /\s/.test(ch) || ch === '￼';
+}
+
+/**
+ * [doogle] 캐럿이 있는 본문·셀·글상자 문단에서 낱말(공백으로 나뉜 어절) 또는 문단 전체를 선택한다.
+ * 두 번·세 번 누르기에서 부른다. 머리말/꼬리말·각주, 개체·셀 블록 선택, 배치 모드에서는 하지 않는다.
+ * @returns 선택했으면 true
+ */
+export function selectTextUnitAtCursor(this: any, unit: 'word' | 'paragraph'): boolean {
+  if (!this.active) return false;
+  if (this.imagePlacementMode || this.textboxPlacementMode || this.connectorDrawingMode || this.polygonDrawingMode) return false;
+  const cursor = this.cursor;
+  if (cursor.isInHeaderFooter() || cursor.isInFootnote()) return false;
+  if (cursor.isInPictureObjectSelection() || cursor.isInTableObjectSelection() || cursor.isInCellSelectionMode()) return false;
+  const { cursorRect: _staleRect, ...pos } = cursor.getPosition() as DocumentPosition;
+  let len = 0;
+  try {
+    if ((pos.cellPath?.length ?? 0) > 0 && pos.parentParaIndex !== undefined) {
+      len = this.wasm.getCellParagraphLengthByPath(pos.sectionIndex, pos.parentParaIndex, JSON.stringify(pos.cellPath));
+    } else if (pos.parentParaIndex !== undefined) {
+      len = this.wasm.getCellParagraphLength(pos.sectionIndex, pos.parentParaIndex, pos.controlIndex!, pos.cellIndex!, pos.cellParaIndex!);
+    } else {
+      len = this.wasm.getParagraphLength(pos.sectionIndex, pos.paragraphIndex);
+    }
+  } catch {
+    return false;
+  }
+  if (len <= 0) return false;
+  let start = 0;
+  let end = len;
+  if (unit === 'word') {
+    // 코어 오프셋은 Unicode scalar 단위다 — Array.from 으로 맞춘다.
+    const chars = Array.from(String(this.getTextAt({ ...pos, charOffset: 0 }, len) ?? ''));
+    if (chars.length === 0) return false;
+    const at = Math.min(Math.max(pos.charOffset, 0), chars.length - 1);
+    const breakClass = isWordBreakChar(chars[at]);
+    start = at;
+    end = at + 1;
+    while (start > 0 && isWordBreakChar(chars[start - 1]) === breakClass) start--;
+    while (end < chars.length && isWordBreakChar(chars[end]) === breakClass) end++;
+  }
+  cursor.clearSelection();
+  cursor.moveTo({ ...pos, charOffset: start });
+  cursor.setAnchor();
+  cursor.moveTo({ ...pos, charOffset: end });
+  cursor.resetPreferredX();
+  this.updateCaret();
+  this.textarea?.focus();
+  return true;
 }
 
 export function onContextMenu(this: any, e: MouseEvent): void {
@@ -1668,22 +1786,16 @@ export function onMouseMove(this: any, e: MouseEvent): void {
           newY = fy + Math.round(dist * Math.sin(snapAngle));
         }
       }
-      // 고정점: 현재 속성에서 가져옴
-      try {
-        const bbox = this.findPictureBbox(st.ref);
-        if (!bbox) return;
-        // 현재 시작/끝 글로벌 좌표
-        const gx1 = Math.round(bbox.x1 * PX2HWP);
-        const gy1 = Math.round(bbox.y1 * PX2HWP);
-        const gx2 = Math.round(bbox.x2 * PX2HWP);
-        const gy2 = Math.round(bbox.y2 * PX2HWP);
-        const [sx, sy, ex, ey] = st.endpoint === 'start'
-          ? [newX, newY, gx2, gy2]
-          : [gx1, gy1, newX, newY];
-        this.wasm.moveLineEndpoint(st.ref.sec, st.ref.ppi, st.ref.ci, sx, sy, ex, ey);
-        this.eventBus.emit('document-changed');
-        this.renderPictureObjectSelection();
-      } catch { /* ignore */ }
+      // [doogle] 끄는 동안에는 점선 예비 선만 그리고 문서는 놓을 때(finishLineEndpointDrag) 한 번 바꾼다 —
+      // 매 프레임 moveLineEndpoint 로 구역 전체를 다시 조판해 64쪽 문서에서 프레임마다 0.5초 넘게 멈췄다
+      // (그림 끌기와 같은 꼴). 고정점은 끌기 시작 때 잡은 원래 끝점(문서는 끄는 동안 그대로다).
+      const o = st.orig;
+      if (!o) return;
+      const [sx, sy, ex, ey] = st.endpoint === 'start'
+        ? [newX, newY, o.ex, o.ey]
+        : [o.sx, o.sy, newX, newY];
+      st.pending = { sx, sy, ex, ey };
+      drawLineEndpointPreview(st, cr);
     });
     return;
   }
@@ -2123,7 +2235,11 @@ function bringShapeToFront(this: any, picHit: any): void {
         meta: { refresh: 'full' },
       });
       this.eventBus.emit('document-changed');
-    } catch { /* ignore */ }
+    } catch (err) {
+      // [doogle] 종전 `catch {}` — 실패해도 조용했다. 편집 오류 경계를 거친 실패는 경계가 막힘 알림·복구 알림을
+      // 따로 띄우므로(main.ts publish, doogle/shell/edit-blocked.ts) 여기서는 원인만 콘솔에 남긴다.
+      console.warn('[InputHandler] 맨 앞으로 보내기 실패:', err);
+    }
   }
 }
 
@@ -2134,6 +2250,18 @@ function bringShapeToFront(this: any, picHit: any): void {
  */
 export function finishLineEndpointDrag(this: any): void {
   const st = this.lineEndpointState;
+  // [doogle] 끄는 동안은 예비 선만 그렸다 — 여기서 한 번 문서에 적용하고 아래에서 그대로 기록한다.
+  st?.preview?.remove();
+  if (st && st.orig && st.pending) {
+    try {
+      const p = st.pending;
+      this.wasm.moveLineEndpoint(st.ref.sec, st.ref.ppi, st.ref.ci, p.sx, p.sy, p.ex, p.ey);
+      this.eventBus.emit('document-changed');
+      this.renderPictureObjectSelection();
+    } catch (err) {
+      console.warn('[InputHandler] 직선 끝점 이동 실패:', err);
+    }
+  }
   if (st && st.orig) {
     try {
       const PX2HWP = 75;
@@ -2163,6 +2291,31 @@ export function finishLineEndpointDrag(this: any): void {
   this.lineEndpointState = null;
   this.container.style.cursor = '';
   if (this.dragRafId) { cancelAnimationFrame(this.dragRafId); this.dragRafId = 0; }
+}
+
+/** [doogle] 직선 끝점 끌기 예비 선(점선) — 쪽 좌표(HWPUNIT) 끝점을 화면에 그린다. 문서는 건드리지 않는다. */
+function drawLineEndpointPreview(st: any, contentRect: DOMRect): void {
+  const PX2HWP = 75;
+  const toClient = (x: number, y: number) => ({
+    x: contentRect.left + st.pageLeft + (x / PX2HWP) * st.zoom,
+    y: contentRect.top + st.pageOffset + (y / PX2HWP) * st.zoom,
+  });
+  const a = toClient(st.pending.sx, st.pending.sy);
+  const b = toClient(st.pending.ex, st.pending.ey);
+  if (!st.preview) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('style', 'position:fixed;left:0;top:0;width:100vw;height:100vh;pointer-events:none;z-index:9999;overflow:visible;');
+    const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+    line.setAttribute('stroke', '#1a73e8');
+    line.setAttribute('stroke-width', '1.5');
+    line.setAttribute('stroke-dasharray', '5,3');
+    svg.appendChild(line);
+    document.body.appendChild(svg);
+    st.preview = svg;
+  }
+  const line = st.preview.firstChild as SVGLineElement;
+  line.setAttribute('x1', String(a.x)); line.setAttribute('y1', String(a.y));
+  line.setAttribute('x2', String(b.x)); line.setAttribute('y2', String(b.y));
 }
 
 function getRotatedCursor(dir: string, angleDeg: number): string {

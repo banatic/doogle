@@ -17,6 +17,9 @@
 
 import { makeOption } from './dom-utils';
 import { enableDialogDrag } from './dialog-drag';
+import { showConfirm } from './confirm-dialog';
+// [doogle] 닫힐 때 편집기 초점 되돌리기(공용 모달과 같은 신호)
+import { MODAL_DIALOG_CLOSED_EVENT } from './dialog';
 import { HWPUNIT_PER_MM } from '@/core/hwp-constants';
 
 import { t as i18nText } from '../i18n/index.ts';
@@ -103,11 +106,17 @@ export class TableCreateDialog {
       this.popup.style.top = '50%';
       this.popup.style.transform = 'translate(-50%,-50%)';
     }
+    // [doogle] 판에 초점을 주지 않아 Esc 가 판의 keydown 에 닿지 않았다 — 판이 열린 채 남고 친 글자는 뒤 문서로 갔으며,
+    // 다음에 누른 리본 단추는 투명 덮개에 먹혔다. 판이 초점을 받아 Esc 로 닫히게 한다(닫힐 때 hide 가 편집기로 돌려준다).
+    this.popup.focus({ preventScroll: true });
   }
 
   private hide(): void {
     this.popup.remove();
     this.overlay.remove();
+    // [doogle] 취소 단추·바깥 클릭으로 닫으면 초점이 사라진 단추에 남아 이어 친 글자가 버려졌다 —
+    // 공용 모달처럼 닫힘을 알려 편집기가 초점을 되찾게 한다.
+    document.dispatchEvent(new Event(MODAL_DIALOG_CLOSED_EVENT));
   }
 
   private build(): void {
@@ -218,6 +227,10 @@ export class TableCreateDialog {
 
     // Esc로 닫기
     this.popup.tabIndex = 0;
+    // [doogle] 떠 있는 판임을 알린다(보조 기술·떠 있는 창을 세는 시험이 이것으로 찾는다). 초점 테두리는 숨긴다.
+    this.popup.setAttribute('role', 'dialog');
+    this.popup.setAttribute('aria-label', i18nText('dialog.tableCreate.title.text'));
+    this.popup.style.outline = 'none';
     this.popup.addEventListener('keydown', (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -402,10 +415,30 @@ export class TableCreateDialog {
     });
 
     const self = this;
-    function close() { overlay.remove(); }
+    // [doogle] Esc·취소·× 로 닫으면 초점이 지운 입력 칸에 남아 이어 친 글자가 버려졌다 — 닫힘을 알린다.
+    function close() { overlay.remove(); document.dispatchEvent(new Event(MODAL_DIALOG_CLOSED_EVENT)); }
+    let confirming = false;
     function doApply() {
       const rows = Math.max(1, Math.min(256, parseInt(rowInput.value, 10) || 2));
       const cols = Math.max(1, Math.min(256, parseInt(colInput.value, 10) || 3));
+      // [doogle] 칸이 아주 많은 표는 엔진이 만드는 동안 화면이 멈춘다(실측 200×200 약 29초, 256×256 약 60초).
+      // 예고 없이 멈추지 않게 만들기 전에 묻는다. 취소하면 이 창으로 돌아와 줄·칸 수를 고칠 수 있다.
+      if (rows * cols >= LARGE_TABLE_CELLS) {
+        if (confirming) return;
+        confirming = true;
+        void showConfirm('큰 표 만들기',
+          `${rows}×${cols} 표(${(rows * cols).toLocaleString()}칸)는 만드는 데 오래 걸립니다 — 200×200 표에서 약 30초,\n`
+          + `256×256 표에서 약 1분 동안 편집기가 멈췄습니다.\n그래도 만들까요?`,
+        ).then((ok) => {
+          confirming = false;
+          if (ok) apply(rows, cols);
+          else { rowInput.focus(); rowInput.select(); }
+        });
+        return;
+      }
+      apply(rows, cols);
+    }
+    function apply(rows: number, cols: number) {
       const options: TableCreateOptions = { treatAsChar: treatChk.checked };
       if (widthMode.value === 'custom') {
         const totalWidth = mmToHwpunit(Math.max(1, parseFloat(widthVal.value) || 148));
@@ -424,6 +457,9 @@ export class TableCreateDialog {
     rowInput.select();
   }
 }
+
+/** [doogle] 이 칸 수 이상이면 만들기 전에 지연을 알리고 묻는다. */
+export const LARGE_TABLE_CELLS = 10_000;
 
 // ── 헬퍼 함수 ──
 

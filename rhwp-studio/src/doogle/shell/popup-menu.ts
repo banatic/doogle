@@ -23,6 +23,8 @@ export function closePopupMenu(): void {
 
 export function openPopupMenu(anchor: HTMLElement, entries: PopupEntry[], label: string, focusFirst = false): void {
   current?.close(false);
+  const prevFocus = document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+    ? document.activeElement : null;
 
   const menu = document.createElement('div');
   menu.className = 'dg-popup';
@@ -78,7 +80,10 @@ export function openPopupMenu(anchor: HTMLElement, entries: PopupEntry[], label:
     }
     const pick = () => {
       if (entry.disabled) return;
+      // 키보드로 고르면 초점이 지워질 항목 위에 있다 — 그대로 지우면 body 로 빠지므로 열기 전 자리로 돌려준다
+      const hadFocus = menu.contains(document.activeElement);
       close(false);
+      if (hadFocus && prevFocus?.isConnected) prevFocus.focus({ preventScroll: true });
       entry.onPick?.(anchor);
     };
     item.addEventListener('mousedown', (e) => { e.preventDefault(); });
@@ -115,8 +120,18 @@ export function openPopupMenu(anchor: HTMLElement, entries: PopupEntry[], label:
     const t = e.target as Node;
     if (!menu.contains(t) && !anchor.contains(t)) close(false);
   };
+  // 마우스로 연 차림표는 초점이 편집 입력에 남아 있어 차림표의 keydown 이 Esc 를 받지 못한다 — 그래서
+  // 차림표가 Esc 로 닫히지 않고 Esc 가 편집기로 갔다. 문서 단계에서 먼저 받아 닫는다. 초점은 차림표 안에
+  // 있었을 때만(키보드로 연 경우) 단추로 돌려주고, 아니면 원래 자리(편집 입력)에 그대로 둔다.
+  const onDocKey = (e: KeyboardEvent) => {
+    if (e.key !== 'Escape' || menu.contains(document.activeElement)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    close(false);
+  };
   menu.addEventListener('keydown', onKey);
   document.addEventListener('pointerdown', onDown, true);
+  document.addEventListener('keydown', onDocKey, true);
   const onResize = () => close(false);
   window.addEventListener('resize', onResize);
 
@@ -124,6 +139,7 @@ export function openPopupMenu(anchor: HTMLElement, entries: PopupEntry[], label:
     if (current?.close !== close) return;
     current = null;
     document.removeEventListener('pointerdown', onDown, true);
+    document.removeEventListener('keydown', onDocKey, true);
     window.removeEventListener('resize', onResize);
     menu.remove();
     anchor.setAttribute('aria-expanded', 'false');

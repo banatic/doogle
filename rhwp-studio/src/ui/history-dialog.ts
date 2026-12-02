@@ -74,12 +74,25 @@ export class HistoryDialog {
     this._open = true;
     this.build();
     document.body.appendChild(this.wrap);
+    // [doogle] 창으로 초점을 옮기고 Esc 로 닫게 한다(문서 비교 창과 같다).
+    this.wrap.tabIndex = -1;
+    this.wrap.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.hide();
+    });
+    this.wrap.focus({ preventScroll: true });
     void this.refreshList();
   }
 
   hide(): void {
     this._open = false;
+    // [doogle] 창 안(또는 body)에 있던 초점은 편집기로 돌려준다.
+    const ae = document.activeElement;
+    const hadFocus = !!this.wrap && (ae === document.body || ae === null || this.wrap.contains(ae));
     this.wrap?.remove();
+    if (hadFocus) this.services.getInputHandler()?.focus();
   }
 
   private build(): void {

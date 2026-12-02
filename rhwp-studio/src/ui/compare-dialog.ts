@@ -65,11 +65,24 @@ export class CompareDialog {
     this._open = true;
     this.build();
     document.body.appendChild(this.wrap);
+    // [doogle] 창으로 초점을 옮기고 Esc 로 닫게 한다 — 초점이 편집 입력에 남아 Esc 가 창에 닿지 않았다.
+    this.wrap.tabIndex = -1;
+    this.wrap.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.hide();
+    });
+    this.wrap.focus({ preventScroll: true });
   }
 
   hide(): void {
     this._open = false;
+    // [doogle] 창 안(또는 body)에 있던 초점은 편집기로 돌려준다 — 안 그러면 × 로 닫은 뒤 타자가 사라졌다.
+    const ae = document.activeElement;
+    const hadFocus = !!this.wrap && (ae === document.body || ae === null || this.wrap.contains(ae));
     this.wrap?.remove();
+    if (hadFocus) this.services.getInputHandler()?.focus();
   }
 
   private build(): void {

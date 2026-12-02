@@ -522,7 +522,8 @@ export function onCompositionEnd(this: any): void {
         this.executeOperation({
           kind: 'record',
           command: new InsertTextCommand(
-            anchor, insertedText, undefined, bodyLogical ? this.getPendingCharShape?.() : undefined,
+            // [doogle] 일반 조합도 예약 서식을 기록한다 — 없으면 다시 하기(redo)가 서식 없이 넣는다.
+            anchor, insertedText, undefined, this.getPendingCharShape?.(),
             covered, fragmentId === null ? [] : [fragmentId], bodyLogical,
           ),
         });

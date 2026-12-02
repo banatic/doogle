@@ -36,12 +36,17 @@ export const MUTATING_METHODS: readonly string[] = [
   'insertTableColumn', 'deleteTableRow', 'deleteTableColumn', 'mergeTableCells',
   'splitTableCell', 'splitTableCellInto', 'splitTableCellsInRange', 'resizeTableCells',
   'resizeTableCellsByPath', // [#7189] 중첩 표 셀 크기 조절 — 평면 resizeTableCells 의 경로 변형
+  // [doogle] 표 안의 표 구조·속성 편집 — 평면 API 의 경로 변형
+  'insertTableRowByPath', 'insertTableColumnByPath', 'deleteTableRowByPath', 'deleteTableColumnByPath',
+  'mergeTableCellsByPath', 'splitTableCellIntoByPath', 'setCellPropertiesByPath', 'setTablePropertiesByPath',
+  'deleteTableByPath', 'setCellZonePropertiesByPath',
   'moveTableOffset', 'setTableProperties', 'setCellProperties', 'setCellZoneProperties',
   'applyCellBorderFillIds', 'removeBorderFillTails',
   'pasteTableCellsTransposed', 'transposeTableCellsInPlace', 'pasteTableCellsTransposedAsTable',
   'evaluateTableFormula',
   // 그림/도형/수식 개체
   'insertPicture', 'insertPictureInCell', 'relocateFloatingPicture',
+  'insertPictureInHeaderFooter', // [doogle] 머리말 편집 중 그림 넣기
   'assignPictureImage', 'setPictureProperties',
   'setHeaderFooterPictureProperties', 'setCellPicturePropertiesByPath',
   'setCellShapePropertiesByPath', 'deletePictureControl', 'deleteCellPictureControlByPath',

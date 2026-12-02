@@ -64,6 +64,37 @@ function safeRead(read: () => Record<string, unknown>): Record<string, unknown> 
 /** 문서를 바꾸지 않는 엔진 메서드 이름 (읽기·질의·그리기·클립보드 복사·스냅샷 관리) */
 const READ_ONLY_METHOD_RE = /^(get|search|render|pageCount|logicalTo|textTo|evaluate|measure|export|copy|saveSnapshot|importSnapshot|discardSnapshot|has[A-Z])/;
 
+/**
+ * 문서마다 두글이 쥐고 있는 엔진 스냅샷 id — 엔진 저장소(상한 100)는 실행 취소 기록과 같이 쓴다. 실행 취소 예산은
+ * 이 수만큼 덜 쓴다(agentSnapshotReserve → WasmBridge.snapshotReserve). 코어가 말없이 축출한 id 는 남아 있을 수
+ * 있다 — 그만큼 넉넉히 셀 뿐이다.
+ */
+const heldSnapshots = new WeakMap<object, Set<number>>();
+
+function noteHeld(doc: EngineDoc, id: number, held: boolean): void {
+  if (!doc || typeof doc !== 'object' || !Number.isFinite(id)) return;
+  let set = heldSnapshots.get(doc);
+  if (held) {
+    if (!set) heldSnapshots.set(doc, set = new Set());
+    set.add(id);
+  } else {
+    set?.delete(id);
+  }
+}
+
+/** 한 번의 쓰기·지점·되돌리기가 잠깐 더 쥐는 스냅샷 수(쓰기 복원점·undo 지점·지점 추가·바이트 되살리기) */
+const AGENT_SNAPSHOT_TRANSIENT = 4;
+
+/**
+ * 실행 취소 예산에서 뺄 몫 — 두글이 지금 이 문서의 스냅샷을 쥐고 있을 때만(쥔 수 + 잠깐 더 쥘 몫), 아니면 0.
+ * 에이전트를 쓰지 않은 문서는 실행 취소 깊이가 줄지 않는다.
+ */
+export function agentSnapshotReserve(doc: unknown): number {
+  if (!doc || typeof doc !== 'object') return 0;
+  const n = heldSnapshots.get(doc)?.size ?? 0;
+  return n > 0 ? n + AGENT_SNAPSHOT_TRANSIENT : 0;
+}
+
 function isEngineTrap(error: unknown): boolean {
   return typeof WebAssembly !== 'undefined' && error instanceof WebAssembly.RuntimeError;
 }
@@ -757,7 +788,9 @@ export class Engine {
   // ─── 스냅샷 ────────────────────────────────────────────
 
   saveSnapshot(): number {
-    return Number(this.call('saveSnapshot'));
+    const id = Number(this.call('saveSnapshot'));
+    noteHeld(this.doc, id, true);
+    return id;
   }
 
   restoreSnapshot(id: number): void {
@@ -766,12 +799,15 @@ export class Engine {
   }
 
   discardSnapshot(id: number): void {
+    noteHeld(this.doc, id, false);
     try { this.call('discardSnapshot', id); } catch { /* 이미 축출됐다 */ }
   }
 
   /** 문서 바이트(HWP/HWPX)를 스냅샷으로만 넣는다 — 지금 문서는 그대로 (문서 갈래 복원) */
   importSnapshot(bytes: Uint8Array): number {
-    return Number(this.call('importSnapshot', bytes));
+    const id = Number(this.call('importSnapshot', bytes));
+    noteHeld(this.doc, id, true);
+    return id;
   }
 
   /** 지금 문서를 HWP 바이트로 */
