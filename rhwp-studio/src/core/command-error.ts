@@ -28,6 +28,11 @@ export interface CommandFailureCheckpoint {
   editingUnchanged(): boolean;
   historyUnchanged(): boolean;
   dirtyUnchanged(): boolean;
+  /**
+   * [doogle] 복구 결과를 모르는 실패('unknown')에서, 문서 모델이 명령 전과 같음을 증명했는가.
+   * 증명했으면(core/model-witness.ts) 거절된 명령처럼 다룬다. 없거나 false 면 종전대로 막는다.
+   */
+  provedUnchanged?(): boolean;
 }
 
 function isTrap(error: unknown): boolean {
@@ -86,6 +91,11 @@ export class CommandErrorBoundary {
     const report = Promise.resolve().then(async (): Promise<CommandErrorV1> => {
       const checks = { content: false, editing: false, history: false, dirty: false, ready: false };
       let recovery: CommandErrorV1['recovery'] = rollback === 'failed' ? 'failed' : 'unknown';
+      // [doogle] 스냅샷 없이 도는 명령은 실패하면 'unknown' 이다. 엔진 트랩이 아니고 문서 모델이 명령 전과
+      // 같다고 증명되면 문서를 바꾸기 전에 거절된 것이다 — 아래의 편집 상태·기록·dirty 확인은 그대로 거친다.
+      if (rollback === 'unknown' && !isTrap(cause) && sessionId === this.sessionId()) {
+        try { if (checkpoint.provedUnchanged?.() === true) rollback = 'rejected'; } catch { /* 증명 실패 = 모름 */ }
+      }
       if (!isTrap(cause) && (rollback === 'restored' || rollback === 'rejected')
           && sessionId === this.sessionId()) {
         try {

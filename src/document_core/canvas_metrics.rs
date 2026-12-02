@@ -16,6 +16,8 @@ pub(crate) struct CanvasMetricSession {
     enabled: bool,
     pub(super) pending: Option<super::canvas_metric_requests::PendingCanvasRequests>,
     pub(super) next_request: u64,
+    /// [doogle] 요청 수집의 글 조각 단위 보관소. 세션(문서·글꼴 세대)과 수명이 같다.
+    pub(super) run_memo: super::canvas_metric_requests::RunMemo,
 }
 
 impl CanvasMetricSession {
@@ -51,6 +53,7 @@ impl DocumentCore {
             enabled: false,
             pending: None,
             next_request: 0,
+            run_memo: Default::default(),
         }); // dropping the old owner invalidates retained TextStyles too
         self.styles.supplemental_metrics = None;
         if was_active {

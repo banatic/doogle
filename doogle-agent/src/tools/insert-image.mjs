@@ -112,6 +112,11 @@ async function readImageFile(imagePath, openFile) {
  */
 export async function prepareInsertImageArgs(args, allowedRoots = [], { openFile = open } = {}) {
   const { imagePath, imageBase64, extension, ...rest } = args ?? {};
+  // attachment 는 hub 가 대화의 참고 파일에서 꺼내 imageBase64 로 바꾼 뒤에 여기로 온다 — 남아 있으면
+  // 대화가 없는 호출(doogle-mcp 등)이다.
+  if (typeof rest.attachment === 'string' && rest.attachment.length > 0) {
+    throw imageError('NOT_AVAILABLE', 'attachment names a file attached in the doogle sidebar chat — it is not available here. Pass imagePath or imageBase64 + extension.');
+  }
   let bytes;
   let fromBase64 = false;
   if (typeof imagePath === 'string' && imagePath.length > 0) {

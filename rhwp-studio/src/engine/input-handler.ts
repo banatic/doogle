@@ -2,6 +2,7 @@ import { executeFormButton, applyFormActionPlan } from './input-handler-form-act
 import { assertFormActionsEnabled } from '../core/form-action-policy.ts';
 import type { FormActionPlan } from '../../../rhwp-shared/forms/action-runtime';
 import { CommandErrorBoundary, type CommandErrorV1 } from '../core/command-error';
+import { ModelWitness } from '../core/model-witness';
 import { isBodyControl } from './picture-hit-policy';
 import { showToast } from '@/ui/toast';
 import { t } from '@/i18n/index';
@@ -3405,6 +3406,8 @@ export class InputHandler {
   private commandErrors: CommandErrorBoundary | null = null;
   private readCommandDirty: (() => boolean) | null = null;
   private insideCommandBoundary = false;
+  /** [doogle] 실패한 명령이 문서를 바꾸지 않았음을 증명하는 증인 — 증명되면 문서를 막지 않는다 */
+  private modelWitness: ModelWitness | null = null;
 
   configureCommandErrors(options: { isDirty(): boolean; render(): Promise<void>; publish(payload: CommandErrorV1): void }): void {
     this.readCommandDirty = options.isDirty;
@@ -3422,6 +3425,11 @@ export class InputHandler {
       },
       publish: options.publish,
     });
+    this.modelWitness?.dispose();
+    this.modelWitness = new ModelWitness(this.wasm, () => !this.isComposing && !this.deferredPaginationPending);
+    // 경계를 거치지 않는 변경(끌어 옮기기, 에이전트 쓰기 등)도 지문을 낡게 한다
+    this.eventBus.on('document-changed', () => this.modelWitness?.touch());
+    this.modelWitness.ensure();
   }
 
   getCommandErrorState() { return this.commandErrors?.state() ?? null; }
@@ -3442,9 +3450,14 @@ export class InputHandler {
     const editing = structuredClone(readEditing());
     // IME와 지연 pagination의 실행 중 상태는 v1의 성공 증거에 포함되지 않는다.
     const eligible = !this.isComposing && !this.deferredPaginationPending;
+    const witness = this.modelWitness;
     this.history.lastFailureRecovery = 'unknown';
     this.insideCommandBoundary = true;
-    try { run(); }
+    try {
+      run();
+      // [doogle] 성공한 명령은 문서를 바꿨을 수 있다 — 낡은 지문으로 다음 실패를 판정하지 않게 한다
+      witness?.touch();
+    }
     catch (cause) {
       throw boundary.fail(operation, cause, eligible ? this.history.lastFailureRecovery : 'unknown', {
         restoreEditing: () => {
@@ -3458,6 +3471,7 @@ export class InputHandler {
         editingUnchanged: () => cursor.unchanged() && JSON.stringify(readEditing()) === JSON.stringify(editing),
         historyUnchanged,
         dirtyUnchanged: () => this.readCommandDirty!() === dirty,
+        provedUnchanged: () => eligible && witness?.proveUnchanged() === true,
       }, sessionId);
     } finally { this.insideCommandBoundary = false; }
   }

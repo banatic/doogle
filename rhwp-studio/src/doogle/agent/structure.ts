@@ -40,7 +40,8 @@ export const STRUCTURE_LEGEND = 'Lines: "s<sec> p<paraIdx> (<length>) <text>"; �
   + '▦ after a cellIdx = that cell holds a nested table, listed under the outer table as "nested table in [cellIdx] … cellPath […]"; '
   + 'address its cells with the outer cell plus that cellPath, replacing n by the nested [n]. '
   + 'Headers/footers come last as "footer s<sec> (both|odd|even) · cell {…,cellIdx:0}" with paragraphs "  p<n> (<length>) text" '
-  + 'and tables "  table in footer p<n> RxC · cell {…} + cellPath […]" — addressed like nested tables.';
+  + 'and tables "  table in footer p<n> RxC · cell {…} + cellPath […]" — addressed like nested tables. '
+  + 'A text box follows its anchor paragraph as "  textbox c<controlIdx> · cell {…,cellIdx:0}" with its paragraphs "    p<n> (<length>) text" — text box text: that cell with paraIdx n.';
 
 export interface StructureEmphasis { marks: string[]; size: number | null; mixedSize: boolean }
 
@@ -76,6 +77,14 @@ export interface StructureSection {
   paragraphCount: number;
   paragraphs: StructureParagraph[];
   tables: StructureTable[];
+  /** 글이 든 글상자(본문 문단에 걸린 도형) — 글은 cell {paraIdx, controlIdx, cellIdx:0} 의 셀 문단처럼 주소를 단다 */
+  textBoxes?: StructureTextBox[];
+}
+
+export interface StructureTextBox {
+  paraIdx: number;
+  controlIdx: number;
+  paragraphs: StructureCellParagraph[];
 }
 
 /** 머리말·꼬리말 하나 — 문단은 cell {paraIdx, controlIdx, cellIdx:0} 의 셀 문단처럼, 그 안 표는 중첩 표처럼 주소를 단다 */
@@ -421,6 +430,14 @@ export class StructureReader {
       list.push({ paraIdx: t.paraIdx, controlIdx: t.controlIdx });
       tablesBySection.set(t.sectionIdx, list);
     }
+    // 글상자일 수 있는 도형 — 엔진이 "글 없음"이라고 한 도형은 뺀다
+    const shapesBySection = new Map<number, Array<{ paraIdx: number; controlIdx: number }>>();
+    for (const o of engine.objects()) {
+      if (o.kind !== 'shape' || o.hasText === false) continue;
+      const list = shapesBySection.get(o.sectionIdx) ?? [];
+      list.push({ paraIdx: o.paraIdx, controlIdx: o.controlIdx });
+      shapesBySection.set(o.sectionIdx, list);
+    }
     let budget = opts.fullText ? STRUCTURE_FULL_TEXT_CHARS : STRUCTURE_PREVIEW_CHARS;
     let paragraphsLeft = opts.maxParagraphs;
     for (const [sec, [lo, hi]] of [...spans.entries()].sort((a, b) => a[0] - b[0])) {
@@ -449,6 +466,14 @@ export class StructureReader {
           section.tables.push(table);
           budget -= tableTextChars(table) + (opts.fullText ? 0 : table.cells.length * 6);
         }
+        for (const shape of shapesBySection.get(sec) ?? []) {
+          if (shape.paraIdx !== p) continue;
+          const boxChars = opts.fullText ? Math.max(1, Math.min(budget, 2000)) : Math.min(opts.maxPreviewChars, CELL_PREVIEW_CHARS);
+          const box = this.textBox(sec, shape.paraIdx, shape.controlIdx, boxChars);
+          if (!box) continue;
+          (section.textBoxes ??= []).push(box);
+          for (const bp of box.paragraphs) budget -= scalarLength(bp.text) + (opts.fullText ? 0 : 8);
+        }
       }
     }
     if (!opts.range && !opts.only) {
@@ -456,6 +481,26 @@ export class StructureReader {
       if (hfs.length > 0) data.headerFooters = hfs;
     }
     return data;
+  }
+
+  /** 글상자의 글 — 글 목록이 없는 도형이거나 글이 하나도 없으면 null */
+  textBox(sectionIdx: number, paraIdx: number, controlIdx: number, maxChars: number): StructureTextBox | null {
+    const cell: CellAddr = { paraIdx, controlIdx, cellIdx: 0 };
+    let n = 0;
+    try { n = this.engine.cellParagraphCount(sectionIdx, cell); } catch { return null; }
+    const paragraphs: StructureCellParagraph[] = [];
+    let any = false;
+    for (let cp = 0; cp < n; cp++) {
+      let length = 0;
+      let text = '';
+      try {
+        length = this.engine.length(sectionIdx, cp, cell);
+        text = length === 0 ? '' : this.engine.text(sectionIdx, cp, cell, 0, Math.min(length, maxChars));
+      } catch { /* 읽지 못한 문단은 빈 문단으로 보인다 */ }
+      if (length > 0) any = true;
+      paragraphs.push({ cellParaIdx: cp, length, text });
+    }
+    return any ? { paraIdx, controlIdx, paragraphs } : null;
   }
 
   /** 머리말·꼬리말과 그 안 표 (구역 순) */
@@ -597,7 +642,8 @@ export function renderCompactStructure(data: StructureData, revisionLabel: strin
         markAt++;
       }
       const anchored = tables.filter((t) => t.paraIdx === para.paraIdx);
-      if (para.length === 0 && anchored.length === 0) {
+      const boxes = (section.textBoxes ?? []).filter((b) => b.paraIdx === para.paraIdx);
+      if (para.length === 0 && anchored.length === 0 && boxes.length === 0) {
         if (emptyStart < 0) emptyStart = para.paraIdx;
         emptyEnd = para.paraIdx;
         continue;
@@ -608,6 +654,7 @@ export function renderCompactStructure(data: StructureData, revisionLabel: strin
         emitTable(lines, sec, table);
         tables.splice(tables.indexOf(table), 1);
       }
+      for (const box of boxes) emitTextBox(lines, box);
     }
     const lastPara = section.paragraphs.at(-1)?.paraIdx;
     while (lastPara !== undefined && markAt < marks.length && marks[markAt].paraIdx <= lastPara) {
@@ -635,6 +682,16 @@ function emitHeaderFooter(lines: string[], hf: StructureHeaderFooter): void {
   for (const table of hf.tables) {
     const hostPara = table.path?.[0]?.cellParaIndex ?? 0;
     emitTable(lines, hf.sectionIdx, table, '  ', undefined, `table in ${hf.kind} p${hostPara}`);
+  }
+}
+
+/** 글상자 — "  textbox c<controlIdx> · cell {…}" 한 줄과 그 문단 "    p<n> (<len>) text" */
+function emitTextBox(lines: string[], box: StructureTextBox): void {
+  lines.push(`  textbox c${box.controlIdx} · cell {paraIdx:${box.paraIdx},controlIdx:${box.controlIdx},cellIdx:0}`);
+  for (const p of box.paragraphs) {
+    if (p.length === 0) continue;
+    const cut = scalarLength(p.text) < p.length;
+    lines.push(`    p${p.cellParaIdx} (${p.length}) ${structureLineText(p.text)}${cut ? '…' : ''}`);
   }
 }
 

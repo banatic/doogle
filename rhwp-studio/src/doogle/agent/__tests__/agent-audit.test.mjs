@@ -372,3 +372,46 @@ test('write failure: 엔진 트랩은 감싸지 않고 그대로 올린다 (호�
   assert.equal(r.ok, false);
   assert.ok(thrown instanceof WebAssembly.RuntimeError, '트랩은 transaction 밖으로 나간다');
 });
+
+// ─── 글상자 안의 글 ─────────────────────────────────────────
+test('get_structure: 글상자의 글이 걸린 문단 아래에 cell 주소와 함께 보인다', async () => {
+  const { StructureReader } = await import('../structure.ts');
+  const boxText = { '3:1': ['알림', '', '10시 강당'] };
+  const engine = {
+    cellParagraphCount(_s, cell) {
+      const paras = boxText[`${cell.paraIdx}:${cell.controlIdx}`];
+      if (!paras) throw new Error('not a text list');
+      return paras.length;
+    },
+    length(_s, p, cell) { return [...boxText[`${cell.paraIdx}:${cell.controlIdx}`][p]].length; },
+    text(_s, p, cell, offset, count) { return [...boxText[`${cell.paraIdx}:${cell.controlIdx}`][p]].slice(offset, offset + count).join(''); },
+  };
+  const reader = new StructureReader(engine);
+  assert.deepEqual(reader.textBox(0, 3, 1, 200), {
+    paraIdx: 3, controlIdx: 1,
+    paragraphs: [{ cellParaIdx: 0, length: 2, text: '알림' }, { cellParaIdx: 1, length: 0, text: '' }, { cellParaIdx: 2, length: 6, text: '10시 강당' }],
+  });
+  assert.equal(reader.textBox(0, 4, 0, 200), null, '글 목록이 없는 도형(선·사각형)은 싣지 않는다');
+  boxText['5:0'] = [''];
+  assert.equal(reader.textBox(0, 5, 0, 200), null, '빈 글상자는 싣지 않는다');
+  assert.equal(reader.textBox(0, 3, 1, 3).paragraphs[2].text, '10시', '미리보기 길이에서 자른다');
+
+  const text = renderCompactStructure({
+    pageCount: 1, sectionCount: 1, pageMarks: [], fullText: false, truncated: false,
+    sections: [{
+      sectionIdx: 0, paragraphCount: 5,
+      paragraphs: [{ paraIdx: 2, length: 0, text: '' }, { paraIdx: 3, length: 0, text: '' }, { paraIdx: 4, length: 2, text: '본문' }],
+      tables: [],
+      textBoxes: [{ paraIdx: 3, controlIdx: 1, paragraphs: [{ cellParaIdx: 0, length: 2, text: '알림' }, { cellParaIdx: 1, length: 0, text: '' }, { cellParaIdx: 2, length: 6, text: '10시' }] }],
+    }],
+  }, 'revision 2');
+  assert.deepEqual(text.split('\n').slice(2), [
+    's0 p2 empty',
+    's0 p3 (0)',
+    '  textbox c1 · cell {paraIdx:3,controlIdx:1,cellIdx:0}',
+    '    p0 (2) 알림',
+    '    p2 (6) 10시…',
+    's0 p4 (2) 본문',
+  ], '글상자가 걸린 빈 문단은 "empty" 로 뭉치지 않는다');
+  assert.match(STRUCTURE_LEGEND, /textbox c<controlIdx>/);
+});

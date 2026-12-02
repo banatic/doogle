@@ -885,10 +885,11 @@ const DEFINITIONS = [
   {
     // imagePath 는 호출한 쪽 프로세스(doogle-mcp 또는 hub)가 prepareInsertImageArgs 로 읽어
     // imageBase64 + extension + naturalWidthPx/HeightPx 로 바꿔 studio 에 넘긴다.
+    // attachment 는 hub 가 그 대화의 참고 파일 저장소에서 그림을 꺼내 imageBase64 로 바꾼다(hub.mjs dispatchTool).
     name: 'insert_image',
     kind: 'write',
     label: '그림 삽입',
-    description: `Insert an image at charOffset, inline by default. Source: imagePath (absolute path to a local PNG/JPEG/GIF/BMP ≤5MB) or imageBase64 + extension. Natural 96dpi size capped to body width; widthMm/heightMm override (one keeps the ratio). afterObjects goes after objects at charOffset. positionMode "floating": xMm/yMm from relativeTo (default paragraph), wrap (default square). ${WRITE_POINTER}`,
+    description: `Insert an image at charOffset, inline by default. Source (exactly one): attachment (name of a picture the user attached, as listed in <doogle_attachments>; attachmentImage picks one of several, default 0), imagePath (absolute path to a local PNG/JPEG/GIF/BMP ≤5MB) or imageBase64 + extension. Natural 96dpi size capped to body width; widthMm/heightMm override (one keeps the ratio). afterObjects goes after objects at charOffset. positionMode "floating": xMm/yMm from relativeTo (default paragraph), wrap (default square). ${WRITE_POINTER}`,
     shape: {
       expectedRevision: z.number().int(),
       render: renderParam(),
@@ -897,6 +898,8 @@ const DEFINITIONS = [
       charOffset: z.number().int(),
       cell: cellParam(),
       cellPath: cellPathParam(),
+      attachment: z.string().trim().min(1).max(300).optional().describe('Attachment name exactly as listed, e.g. "로고.png" — the hub reads the picture; sidebar chat only'),
+      attachmentImage: z.number().int().min(0).optional().describe('0-based picture index inside that attachment (default 0)'),
       imagePath: z.string().optional(),
       imageBase64: z.string().optional(),
       extension: z.enum(['png', 'jpg', 'jpeg', 'gif', 'bmp']).optional(),

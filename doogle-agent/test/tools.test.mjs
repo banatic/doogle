@@ -264,7 +264,11 @@ test('validateArgs rejects with careful messages', () => {
   bad('apply_list', { expectedRevision: 1, sectionIdx: 0, startParaIdx: 2, endParaIdx: 5 }, /requires format/);
   bad('apply_list', { expectedRevision: 1, sectionIdx: 0, startParaIdx: 5, endParaIdx: 2, format: '1.' }, /reversed/);
   bad('set_bookmark', { expectedRevision: 1, op: 'add', name: 'b' }, /op "add" requires sectionIdx/);
-  bad('insert_image', { expectedRevision: 1, sectionIdx: 0, paraIdx: 0, charOffset: 0 }, /exactly one of imagePath or imageBase64/);
+  bad('insert_image', { expectedRevision: 1, sectionIdx: 0, paraIdx: 0, charOffset: 0 }, /exactly one of attachment, imagePath or imageBase64/);
+  ok('insert_image', { expectedRevision: 1, sectionIdx: 0, paraIdx: 0, charOffset: 0, attachment: '도장.png' });
+  ok('insert_image', { expectedRevision: 1, sectionIdx: 0, paraIdx: 0, charOffset: 0, attachment: '쪽 그림.pdf', attachmentImage: 2 });
+  bad('insert_image', { expectedRevision: 1, sectionIdx: 0, paraIdx: 0, charOffset: 0, attachment: 'a.png', imagePath: '/a.png' }, /exactly one of attachment/);
+  bad('insert_image', { expectedRevision: 1, sectionIdx: 0, paraIdx: 0, charOffset: 0, imagePath: '/a.png', attachmentImage: 0 }, /attachmentImage needs attachment/);
   bad('insert_image', { expectedRevision: 1, sectionIdx: 0, paraIdx: 0, charOffset: 0, imagePath: '/a.png', xMm: 3 }, /need positionMode "floating"/);
   bad('no_such_tool', {}, /unknown tool/);
   bad('get_structure', 'nope', /must be an object/);

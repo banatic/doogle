@@ -1,0 +1,111 @@
+# 두글(doogle) 시험 — push · PR 마다 엔진 단위 시험과 편집기·에이전트 단위 시험을 돌린다.
+#
+# fork(banatic/doogle) 전용이다. upstream 에 이 파일이 들어가도 job 의 `github.repository`
+# 가드 때문에 아무것도 실행되지 않는다.
+#
+# 엔진 시험은 개발 기계에서 한 번에 10분 넘게 걸려(컴파일 포함) 잘 돌리지 않는다.
+# 그래서 Rust 수정이 단위 시험 없이 릴리스에 들어가는 일이 있었다 — 여기서 막는다.
+#
+#   engine : cargo test -p rhwp --lib + rhwp-password-crypto
+#            (워크스페이스 전체는 crates/rhwp-contracts 가 이 fork 에 없는 mydocs/ 를 include 해
+#             컴파일되지 않는다 — docs/doogle/ENGINE_GAPS.md §8.1)
+#            이 fork 는 upstream 견본 파일을 지워 그 파일을 여는 시험 110개가 늘 실패한다.
+#            scripts/doogle/engine-tests.mjs 가 .github/doogle-engine-known-failures.txt 에 없는
+#            실패만 실패로 본다.
+#   studio : tsc(WASM 바인딩은 stub) + node --test (가짜 엔진. 실제 엔진이 필요한 시험은 pkg/ 가 없으면 건너뛴다)
+#   agent  : node --test (허브·도구·provider)
+#
+# 화면 E2E(rhwp-studio/e2e, 약 2시간)와 모델을 쓰는 평가(doogle-agent/eval)는 여기서 돌리지 않는다.
+name: Doogle CI
+
+on:
+  push:
+    branches: [doogle]
+  pull_request:
+    branches: [doogle, release]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doogle-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    if: github.repository == 'banatic/doogle'
+    # 릴리스 빌드와 같은 OS 에서 돌린다(로컬에서 확인한 것도 Windows 다).
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      # 루트 rust-toolchain.toml(1.93.1 고정) 대신 stable 을 쓴다 — 릴리스 workflow 와 같다.
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable 브랜치 (2026-08-01 시점)
+        with:
+          toolchain: stable
+
+      - name: Rust build cache (engine tests)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: engine-test
+          workspaces: . -> target
+
+      # 알려진 실패(지운 견본 파일을 여는 시험)는 넘기고, 새 실패만 잡는다.
+      - name: Engine unit tests (rhwp)
+        run: node scripts/doogle/engine-tests.mjs
+
+      - name: Password crypto tests
+        run: cargo test -p rhwp-password-crypto --locked
+
+  studio:
+    if: github.repository == 'banatic/doogle'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: rhwp-studio/package-lock.json
+
+      - name: Install rhwp-studio dependencies
+        working-directory: rhwp-studio
+        run: npm ci
+
+      # pkg/ 를 빌드하지 않는다 — @wasm/rhwp.js 는 types/wasm-ci-unit-stub.d.ts 로 대신한다.
+      - name: Type check (WASM stub)
+        working-directory: rhwp-studio
+        run: npx tsc --noEmit -p tsconfig.ci-unit.json
+
+      - name: Unit tests
+        working-directory: rhwp-studio
+        run: npm test
+
+  agent:
+    if: github.repository == 'banatic/doogle'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: doogle-agent/package-lock.json
+
+      - name: Install doogle-agent dependencies
+        working-directory: doogle-agent
+        run: npm ci
+
+      - name: Unit tests
+        working-directory: doogle-agent
+        run: npm test

@@ -395,6 +395,48 @@ describe('hub: 참고 파일', () => {
     mcp.close();
   });
 
+  test('붙인 그림을 insert_image {attachment} 로 문서에 넣는다 — hub 가 그림 바이트로 바꿔 화면에 보낸다', async () => {
+    const s = new Client(url('studio'));
+    await s.open();
+    const at = { expectedRevision: 1, sectionIdx: 0, paraIdx: 0, charOffset: 0 };
+    s.send({
+      type: 'chat_send', threadId: 'a1', providerId: 'fake', mode: 'full',
+      text: calls([
+        ['insert_image', { ...at, attachment: '도장.png', widthMm: 20 }],
+        ['insert_image', { ...at, attachment: '신청자.txt' }],
+        ['insert_image', { ...at, attachment: '없음.png' }],
+        ['insert_image', { ...at, attachment: '도장.png', attachmentImage: 3 }],
+        ['insert_image', { ...at, attachment: '도장.png', imagePath: '/tmp/a.png' }],
+      ]),
+    });
+    const call = await s.next((m) => m.type === 'tool_call' && m.name === 'insert_image');
+    assert.equal(call.args.imageBase64, PNG);
+    assert.equal(call.args.extension, 'png');
+    assert.deepEqual([call.args.naturalWidthPx, call.args.naturalHeightPx, call.args.widthMm], [1, 1, 20]);
+    assert.ok(!('attachment' in call.args) && !('attachmentImage' in call.args), '화면에는 그림 바이트만 간다');
+    s.send({ type: 'tool_result', callId: call.callId, ok: true, result: { inserted: true } });
+    const events = await s.collectTurn('a1');
+    assert.equal(events.at(-1).reason, 'done');
+    const [ok, notPicture, missing, outOfRange, twoSources] = seen.at(-1).results;
+    assert.equal(ok.ok, true);
+    assert.equal(notPicture.error.code, 'NO_IMAGE');
+    assert.equal(missing.error.code, 'ATTACHMENT_NOT_FOUND');
+    assert.match(missing.error.message, /"도장\.png"/, '붙어 있는 이름을 알려 준다');
+    assert.equal(outOfRange.error.code, 'IMAGE_OUT_OF_RANGE');
+    assert.equal(twoSources.error.code, 'INVALID_ARGS');
+    s.close();
+  });
+
+  test('외부 MCP 에이전트는 insert_image 의 attachment 를 쓸 수 없다', async () => {
+    const mcp = new Client(url('mcp'));
+    await mcp.open();
+    mcp.send({ type: 'tool_call', callId: 'ia1', name: 'insert_image', args: { expectedRevision: 1, sectionIdx: 0, paraIdx: 0, charOffset: 0, attachment: '도장.png' } });
+    const r = await mcp.next((m) => m.type === 'tool_result' && m.callId === 'ia1');
+    assert.equal(r.ok, false);
+    assert.equal(r.error.code, 'NOT_AVAILABLE');
+    mcp.close();
+  });
+
   test('대화를 지우면 붙인 파일도 지워진다', async () => {
     const s = new Client(url('studio'));
     await s.open();

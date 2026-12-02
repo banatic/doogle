@@ -209,7 +209,11 @@ export function attachmentsBlock(all, fresh = []) {
           how = `${head ? '앞부분만 아래에 있음. ' : ''}read_attachment {name, offset} 로 이어 읽고, 찾을 말이 있으면 {name, find}`;
         }
       }
-      if (meta.images > 0) how += `${how ? ' · ' : ''}그림은 read_attachment {name${meta.images > 1 ? ', image' : ''}} 로 보기`;
+      if (meta.images > 0) {
+        how += `${how ? ' · ' : ''}그림은 read_attachment {name${meta.images > 1 ? ', image' : ''}} 로 보기`;
+        // 그림 파일은 문서에 넣을 수 있다(PDF 쪽 그림 등은 보기용이라 알리지 않는다)
+        if (meta.kind === 'image') how += ' · 문서에 넣으려면 insert_image {attachment: name}';
+      }
       if (format) {
         // 서식 요약(쪽 모양·문단 서식·표) — "이 양식대로" 요청에 쓴다. 작으니(4,000자 안) 따로 센 예산 안에서 통째로 싣는다
         if (format.length <= formatBudget) {

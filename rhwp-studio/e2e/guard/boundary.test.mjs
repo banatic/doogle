@@ -29,8 +29,10 @@ async function readSavedText(browser, url, file) {
   } finally { await other.close(); }
 }
 
+// 엔진이 글을 넣은 **뒤에** 던진다 — 문서가 바뀐 채 명령이 실패했으니 결과를 알 수 없다(막혀야 한다).
+// 엔진을 부르기 전에 난 실패는 문서 지문으로 "그대로"임이 증명되면 막지 않는다(아래 "막힘 아님" 시험).
 async function blockByTyping(ed) {
-  const armed = await armThrowOnce(ed, INSERT_RE);
+  const armed = await armThrowOnce(ed, INSERT_RE, { mutateFirst: true });
   if (!armed.length) throw new Error('글 넣기 메서드를 찾지 못했습니다');
   await typeText(ed, 'X');
   await waitFor(async () => (await boundaryState(ed)) !== 'recovering', 5000, '경계 판정이 끝나지 않음');
@@ -196,6 +198,32 @@ export default [
     await key(ed, 'End');
     await typeText(ed, '!');
     c.ok((await bodyText(ed)).includes('keep!'), `남은 문서에 타자된다: ${JSON.stringify(await bodyText(ed))}`);
+    c.done();
+  }),
+
+  T('막힘 아님: 엔진을 부르기 전에 실패한 글 넣기는 문서가 그대로임을 확인하고 계속 편집된다', async ({ ed }) => {
+    // 스냅샷이 없는 명령(타자)이 실패해도, 한가할 때 떠 둔 문서 지문과 지금 지문이 같으면 문서는 바뀌지 않았다.
+    const c = new Checks();
+    await newDoc(ed);
+    await typeText(ed, 'abc');
+    await sleep(900); // 편집이 멎고 지문을 뜰 때까지(350ms + 여유)
+    const armed = await armThrowOnce(ed, INSERT_RE);
+    c.ok(armed.length > 0, '글 넣기 메서드를 찾았다');
+    await typeText(ed, 'X');
+    await waitFor(async () => (await boundaryState(ed)) !== 'recovering', 5000, '경계 판정이 끝나지 않음');
+    c.ok(await armedFired(ed), '주입한 예외가 일어났다');
+    const state = await boundaryState(ed);
+    console.log(`      [관찰] 엔진 호출 전 예외 뒤 경계 상태=${state}, 본문=${JSON.stringify(await bodyText(ed))}`);
+    c.eq(state, 'ready', '문서가 그대로임이 증명된 실패는 문서를 막지 않는다');
+    c.ok(!(await blockedNotice(ed)), '막힘 알림 없음');
+    c.eq(await bodyText(ed), 'abc', '실패한 타자는 들어가지 않았다');
+    await ed.alive('증명된 실패 뒤');
+    await typeText(ed, 'Q');
+    c.eq(await bodyText(ed), 'abcQ', '같은 자리에서 계속 타자된다');
+    await key(ed, 'Control+KeyZ');
+    await sleep(200);
+    c.ok(!(await bodyText(ed)).includes('Q'), `되돌리기도 그대로 된다: ${JSON.stringify(await bodyText(ed))}`);
+    c.eq(realErrors(ed.takeConsoleErrors(), [/E2E 주입 예외/, /StudioCommandError/]), [], '콘솔 오류');
     c.done();
   }),
 

@@ -64,6 +64,37 @@ export default async function test() {
       const u = await s.w('undo', {});
       assert.ok(u.ok, JSON.stringify(u.error));
     }
+    // 붙인 그림을 이름으로 넣는다 — 모델이 base64 를 옮겨 적지 않고 허브가 첨부 저장소에서 꺼낸다
+    {
+      const n0 = await objectCount(s);
+      const named = {};
+      s.agent.script = async ({ call, rev, say }) => {
+        named.ins = await call('insert_image', { expectedRevision: await rev(), sectionIdx: 0, paraIdx: 0, charOffset: 0, attachment: '직인.png', widthMm: 20 });
+        named.none = await call('insert_image', { expectedRevision: await rev(), sectionIdx: 0, paraIdx: 0, charOffset: 0, attachment: '없는 파일.png' });
+        named.both = await call('insert_image', { expectedRevision: await rev(), sectionIdx: 0, paraIdx: 0, charOffset: 0, attachment: '직인.png', imageBase64: seen.raw, extension: seen.ext });
+        say('직인을 한 번 더 넣었습니다.');
+      };
+      const t = await s.send('붙인 직인을 이름으로 한 번 더 넣어 줘');
+      assert.equal(t.error, null, JSON.stringify(t.error));
+      assert.ok(named.ins?.ok, `insert_image {attachment}: ${JSON.stringify(named.ins?.error)}`);
+      assert.equal(named.none?.ok, false, '없는 첨부 이름은 오류여야 한다');
+      assert.equal(named.both?.ok, false, '원본을 둘 주면 오류여야 한다');
+      assert.equal(await objectCount(s), n0 + 1, '이름으로 넣은 그림이 문서에 하나 늘어야 한다');
+      const props = await s.page.evaluate((p, c) => JSON.parse((window.__wasm.doc ?? window.__wasm).getPictureProperties(0, p, c)), named.ins.result.paraIdx, named.ins.result.controlIdx);
+      assert.equal(props.treatAsChar, true, `이름으로 넣은 그림도 기본은 글자처럼 취급: ${JSON.stringify(props).slice(0, 200)}`);
+      // 대화 밖(화면에서 바로 부른 도구)에서는 첨부를 알 수 없다
+      const outside = await s.w('insert_image', { sectionIdx: 0, paraIdx: 0, charOffset: 0, attachment: '직인.png' });
+      assert.equal(outside.ok, false, '대화 밖 호출은 첨부 이름을 쓸 수 없다');
+      // 되돌리기는 그 대화의 편집만 되돌린다 — 대화 안에서 부른다
+      s.agent.script = async ({ call, rev, say }) => {
+        named.undo = await call('undo', { expectedRevision: await rev() });
+        say('되돌렸습니다.');
+      };
+      const t2 = await s.send('방금 넣은 직인은 빼 줘');
+      assert.equal(t2.error, null, JSON.stringify(t2.error));
+      assert.ok(named.undo?.ok, JSON.stringify(named.undo?.error));
+      assert.equal(await objectCount(s), n0, '되돌리면 그림이 빠진다');
+    }
     await s.alive('첨부 그림 넣기');
     noErrors(s, '첨부 그림 넣기');
 

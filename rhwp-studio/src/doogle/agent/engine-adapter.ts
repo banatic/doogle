@@ -16,6 +16,8 @@ export interface ObjectRef {
   paraIdx: number;
   controlIdx: number;
   kind: 'table' | 'picture' | 'shape' | 'equation' | string;
+  /** 도형이 글 목록(글상자)을 갖는가 — 엔진이 알려 주지 않으면 undefined */
+  hasText?: boolean;
 }
 
 export interface TableDims { rowCount: number; colCount: number; cellCount: number }
@@ -209,6 +211,17 @@ export class Engine {
     if (cell.path && cell.path.length > 1) return null;
     if (cell.cellIdx !== 0) return null;
     return this.headerFooters().find((h) => h.sectionIdx === sectionIdx && h.paraIdx === cell.paraIdx && h.controlIdx === cell.controlIdx) ?? null;
+  }
+
+  /**
+   * 이 셀 주소가 글상자(글이 든 도형)인가. 글상자는 머리말·꼬리말처럼 칸 0 하나짜리로 주소를 잡는다 —
+   * insert_shape textBox 가 돌려주는 cell, get_structure 의 `textbox c<n> · cell {…}` 줄이 이 꼴이다.
+   */
+  isTextBox(sectionIdx: number, cell: CellAddr): boolean {
+    if (cell.path && cell.path.length > 1) return false;
+    if (cell.cellIdx !== 0) return false;
+    return this.objects().some((o) => o.kind === 'shape' && o.hasText === true
+      && o.sectionIdx === sectionIdx && o.paraIdx === cell.paraIdx && o.controlIdx === cell.controlIdx);
   }
 
   /** 이 표 주소가 머리말·꼬리말 안에 있는가 */
@@ -488,14 +501,18 @@ export class Engine {
     if (this.objectsMemo) return this.objectsMemo;
     const out: ObjectRef[] = [];
     if (this.has('getObjects')) {
-      const raw = this.json<Array<{ para: number; controlIndex: number; kind: string }>>('getObjects') ?? [];
+      const raw = this.json<Array<{ para: number; controlIndex: number; kind: string; listId?: number | null }>>('getObjects') ?? [];
       const counts: number[] = [];
       for (let s = 0; s < this.sectionCount(); s++) counts.push(this.paragraphCount(s));
       for (const item of raw) {
         let para = item.para;
         let sec = 0;
         while (sec < counts.length - 1 && para >= counts[sec]) { para -= counts[sec]; sec++; }
-        out.push({ sectionIdx: sec, paraIdx: para, controlIdx: item.controlIndex, kind: item.kind });
+        out.push({
+          sectionIdx: sec, paraIdx: para, controlIdx: item.controlIndex, kind: item.kind,
+          // listId 가 있으면 그 도형은 글상자다(null = 글 없는 도형, 없는 필드 = 모름)
+          ...(item.kind === 'shape' && item.listId !== undefined ? { hasText: item.listId !== null } : {}),
+        });
       }
     } else {
       // 개체 목록이 없는 엔진 — 문단 컨트롤을 표 질의로 훑는다.
@@ -728,6 +745,7 @@ export class Engine {
       return;
     }
     if (this.headerFooterOf(sectionIdx, cell)) return;
+    if (this.isTextBox(sectionIdx, cell)) return;
     let dims: TableDims;
     try {
       dims = this.tableDims(sectionIdx, cell.paraIdx, cell.controlIdx);

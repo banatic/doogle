@@ -196,3 +196,42 @@ upstream WASM에 없다 → E는 capability 목록을 upstream 기준으로 재�
 `applyColumnDef(sec, para, charOffset, scope, count, type, sameWidth, spacingHu)` / `getColumnDefAt(sec, para)`
 (`src/document_core/commands/column_ops.rs`). 에이전트 `set_columns` 가 쓴다 — "표지 1단 · 본문 2단" 은
 본문 첫 문단에서 `scope:"from_here"`.
+
+## 9. 편집 오류 경계의 문서 지문 · 측정 요청 보관소 (2026-12-02)
+
+### 9.1 문서 모델 지문 (`getDocumentModelDigest` · `rebuildDerivedState`)
+
+`src/document_core/doogle/integrity.rs` · export 는 `src/wasm_api/doogle_agent.rs`.
+
+| WASM 메서드 | core | 뜻 |
+|---|---|---|
+| `getDocumentModelDigest()` | `document_model_digest_native` | 문서 모델 전체의 blake3 지문(hex 64자). 조판·쪽 나누기 같은 파생 상태는 넣지 않는다 |
+| `rebuildDerivedState()` | `rebuild_derived_state_checked_native` | 파생 상태(조판·쪽)를 모델에서 다시 만든다. 편집 묶음이 열려 있으면 거절 |
+
+- 쓰임: 편집기의 오류 경계(`rhwp-studio/src/core/command-error.ts`)는 스냅샷 없는 명령(타자 등)이 실패하면
+  결과를 알 수 없어 문서를 막았다. 이제 편집이 멎은 뒤 떠 둔 지문(`core/model-witness.ts`)과 실패 직후 지문이
+  같으면 "문서는 그대로"로 보고, 파생 상태를 다시 만든 뒤 편집을 이어 가게 한다.
+- 증명하지 못하는 경우(종전대로 막힌다): 직전 편집 뒤 350ms 안의 실패, 엔진 트랩(WebAssembly.RuntimeError),
+  편집 묶음이 열린 채 실패, 지문이 달라진 실패.
+- 지문은 upstream 의 `model::raw_provenance::{doc_info_model_digest, section_model_digest}` 를 쓰고,
+  `Document` 를 빠짐없이 구조분해한다 — upstream 이 필드를 더하면 컴파일이 멈춘다(넣을지 판단해야 한다).
+  바이너리(그림 등)는 내용이 아니라 버퍼(길이·주소)로 비교한다.
+- 검증: `cargo test -p rhwp --lib doogle::integrity` 4개, `rhwp-studio` `model-witness.test.mjs` 8개,
+  화면은 `rhwp-studio/e2e/guard/boundary.test.mjs`.
+
+### 9.2 Canvas 측정 요청의 글 조각 단위 보관소
+
+`collect_canvas_metric_requests`(upstream) 는 편집마다 불리면서 문서의 모든 글자에 대해 폭의 출처를 다시
+판정했다(110쪽 문서의 WASM 에서 글자 하나에 0.4~0.5초). `src/document_core/canvas_metric_requests.rs` 에
+글 조각(run) 단위 보관소(`RunMemo`)를 넣었다 — 글 조각의 글과 해소된 스타일(`TextStyle`)이 지난번과
+**값으로 같으면** 판정(`trace_char_width_decisions` · 요청 검증)을 건너뛴다. 문단 조판과 스타일 해소는 매번
+새로 하므로 문서·스타일이 어떻게 바뀌었는지 따로 추적하지 않는다.
+
+- 측정(견본 `kps-ai.hwp` 77쪽, 최적화 네이티브 빌드): 수집 한 번 42ms → 15ms. 남은 15ms 는 문단 조판이다.
+- 해 보고 버린 방법: 문단 `Debug` 출력의 blake3 지문으로 문단째 건너뛰기 — 지문을 뜨는 데 수집만큼 걸려
+  (45ms → 45ms) 이득이 없었다. `Paragraph` 에 값 비교(`PartialEq`)가 없어 문단 단위로는 싸게 비교할 길이 없다.
+- 한도(작업량·깊이·항목 수·바이트)는 종전과 같은 자리에서 센다. 오류가 나면 보관소 없는 종전 경로로 다시
+  수집해 오류의 종류도 종전과 같다. 보관소는 측정 세션에 있어 글꼴 세대·문서가 바뀌면 사라진다.
+- upstream 파일을 직접 고친 곳이다(동기화 때 충돌할 수 있다): `canvas_metric_requests.rs`, `canvas_metrics.rs`(필드 1개).
+- 검증: `cargo test -p rhwp --lib run_memo` 3개 — 견본으로 종전 수집과 결과 비교, 편집 뒤 다시 판정한 글 조각 수,
+  스타일·글꼴 세대 변경. 시간은 `run_memo_timing`(`--ignored --nocapture`).

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const TESTS = ['tools', 'staging', 'checkpoints', 'snapshots', 'tabs', 'connection', 'attach', 'concurrent', 'perf', 'ask', 'cards', 'modes', 'cards-flow', 'sidebar-ui', 'fuzz'];
+const TESTS = ['tools', 'staging', 'checkpoints', 'snapshots', 'tabs', 'connection', 'attach', 'textbox', 'concurrent', 'perf', 'ask', 'cards', 'modes', 'cards-flow', 'sidebar-ui', 'fuzz'];
 const PROBES = ['threads-and-reconnect', 'attachments', 'real-engine', 'nested-and-fill'];
 
 const want = process.argv.slice(2);

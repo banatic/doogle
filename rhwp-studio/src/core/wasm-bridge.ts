@@ -364,6 +364,20 @@ export class WasmBridge {
   /** [doogle] 마지막 Canvas 측정 전체 수집에서 측정을 요청한 글자들 */
   get canvasMetricLastRequestClusters(): ReadonlySet<string> { return this.canvasMetrics.lastRequestClusters; }
 
+  /** [doogle] 문서 모델 지문 — 편집 오류 경계의 증인(core/model-witness.ts)이 쓴다. 엔진이 지원하지 않으면 null */
+  documentModelDigest(): string | null {
+    const doc = this.doc as unknown as { getDocumentModelDigest?: () => string } | null;
+    return typeof doc?.getDocumentModelDigest === 'function' ? doc.getDocumentModelDigest() : null;
+  }
+
+  /** [doogle] 파생 상태(조판)를 모델에서 다시 만든다 — 문서 내용은 바꾸지 않는다. 지원하지 않으면 false */
+  rebuildDerivedState(): boolean {
+    const doc = this.doc as unknown as { rebuildDerivedState?: () => void } | null;
+    if (typeof doc?.rebuildDerivedState !== 'function') return false;
+    doc.rebuildDerivedState();
+    return true;
+  }
+
   /** Discard suspect measurements without manufacturing an external font change. */
   invalidateCanvasMetrics(): void {
     this.canvasMetrics.invalidate();

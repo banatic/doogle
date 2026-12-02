@@ -412,9 +412,10 @@ export function validateCreateTable(args) {
 // insert_image: 원본은 하나만, 떠 있는 배치 인자는 positionMode "floating" 과 함께만.
 // (rhwp-x 의 referenceFileId/clipId/cropPx 원본은 v1 범위 밖이라 뺐다.)
 export function validateInsertImage(args) {
-  const sources = ['imagePath', 'imageBase64'].filter((key) => typeof args[key] === 'string' && args[key].length > 0);
-  if (sources.length !== 1) throw invalidArgs('pass exactly one of imagePath or imageBase64 (+ extension)');
+  const sources = ['attachment', 'imagePath', 'imageBase64'].filter((key) => typeof args[key] === 'string' && args[key].length > 0);
+  if (sources.length !== 1) throw invalidArgs('pass exactly one of attachment, imagePath or imageBase64 (+ extension)');
   if (sources[0] === 'imageBase64' && !args.extension) throw invalidArgs('imageBase64 needs extension (png/jpg/gif/bmp)');
+  if (args.attachmentImage !== undefined && sources[0] !== 'attachment') throw invalidArgs('attachmentImage needs attachment');
   if (args.positionMode !== 'floating') {
     const stray = ['xMm', 'yMm', 'relativeTo', 'wrap'].filter((key) => args[key] !== undefined);
     if (stray.length > 0) throw invalidArgs(`${stray.join('/')} need positionMode "floating"`);

@@ -47,6 +47,22 @@ impl HwpDocument {
             .map_err(|e| e.into())
     }
 
+    // ─── 편집 오류 경계 ───────────────────────────────────
+
+    /// 문서 모델 전체의 지문(hex) — 실패한 편집 명령이 문서를 바꾸지 않았음을 편집기가 증명하는 데 쓴다.
+    /// 같은 문서 인스턴스 안에서만 견준다.
+    #[wasm_bindgen(js_name = getDocumentModelDigest)]
+    pub fn get_document_model_digest(&self) -> String {
+        self.document_model_digest_native()
+    }
+
+    /// 파생 상태(스타일 해석·문단 구성·쪽 나눔)를 모델에서 전부 다시 만든다. 편집 묶음이 열려 있으면 실패한다.
+    #[wasm_bindgen(js_name = rebuildDerivedState)]
+    pub fn rebuild_derived_state_js(&mut self) -> Result<(), JsValue> {
+        self.rebuild_derived_state_checked_native()
+            .map_err(|e| e.into())
+    }
+
     // ─── 읽기 / 측정 ─────────────────────────────────────
 
     /// 전체 페이지 정보를 JSON 배열로 반환한다 (`getPageInfo` 결과의 배열).

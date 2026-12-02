@@ -276,6 +276,12 @@ export async function createHub(opts = {}) {
       }
       if (!v.ok) return { ok: false, error: v.error };
       args = prepared ? { ...v.args, naturalWidthPx, naturalHeightPx } : v.args;
+      if (name === 'insert_image' && !prepared && typeof args.attachment === 'string' && args.attachment.length > 0) {
+        // 대화에 붙인 그림을 문서에 넣는다 — 참고 파일 저장소에서 꺼내 imageBase64 로 바꾼다
+        const source = await attachedImageSource(args, origin, threadId);
+        if (!source.ok) return { ok: false, error: source.error };
+        args = source.args;
+      }
       if (name === 'insert_image' && !prepared && typeof tools.prepareInsertImageArgs === 'function') {
         // 이미지 파일 읽기/base64 검증은 hub에서 (studio는 바이트만 받는다)
         try {
@@ -357,6 +363,31 @@ export async function createHub(opts = {}) {
       return { ...masked, result: { ...masked.result, renderSkipped: 'No picture: a card with sensitive fields is attached to this conversation, and a picture would show those values.' } };
     }
     return masked;
+  }
+
+  /**
+   * insert_image {attachment, attachmentImage?} → {imageBase64, extension}. 그림은 studio 가 붙일 때 만든 것
+   * (긴 변 1568px 안으로 줄인 PNG/JPEG — rhwp-studio attach/attach-read.ts)이라 원본 해상도는 아니다.
+   */
+  async function attachedImageSource(args, origin, threadId) {
+    const fail = (code, message) => ({ ok: false, error: { code, message } });
+    if (origin !== 'agent' || !threadId) {
+      return fail('NOT_AVAILABLE', 'attachment names a file attached in the doogle sidebar chat — it is not available to external agents. Pass imagePath or imageBase64 + extension.');
+    }
+    const { attachment, attachmentImage, ...rest } = args;
+    let read;
+    try {
+      read = await attachments.read(await store.get(threadId), { name: attachment, image: Number.isInteger(attachmentImage) ? attachmentImage : 0 });
+    } catch (err) {
+      return fail('ATTACHMENT_UNAVAILABLE', String(err?.message ?? err));
+    }
+    if (!read.ok) return read;
+    const image = read.result?.image;
+    const extension = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif' }[image?.mimeType];
+    if (!extension || typeof image.base64 !== 'string') {
+      return fail('INVALID_ARGS', `${JSON.stringify(read.result?.name ?? attachment)} is stored as ${image?.mimeType ?? 'an unknown type'}, which cannot be inserted into a document. Ask the user for a PNG or JPEG.`);
+    }
+    return { ok: true, args: { ...rest, imageBase64: image.base64, extension } };
   }
 
   /** hub 가 직접 처리하는 tool (kind 'hub') */

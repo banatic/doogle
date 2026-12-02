@@ -5,6 +5,7 @@
 //! 목록과 상태는 `docs/doogle/ENGINE_GAPS.md` 참조.
 
 mod equation;
+mod integrity;
 mod object;
 mod paragraph_capture;
 mod queries;
