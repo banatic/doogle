@@ -4,8 +4,13 @@ import { detectPlatformKind, type PlatformKind } from '../engine/navigation-keym
 export interface ShortcutDef {
   /** 키 문자 (소문자). 예: 'z', 'b', '=', '-' */
   key: string;
-  /** 물리 키 코드. IME 입력 중 key가 Process일 때 사용한다. 예: 'KeyJ' */
+  /**
+   * 물리 키 코드. IME 입력 중 key가 Process일 때 사용한다. 예: 'KeyJ'
+   * key 가 라틴 글자 하나면 적지 않아도 같은 자리의 물리 키(`Key?`)로 보정한다.
+   */
   code?: string;
+  /** 참이면 글자가 아니라 물리 키(code)로만 맞춘다. 숫자판 키처럼 같은 글자를 내는 키를 가를 때 쓴다. */
+  physical?: boolean;
   /** Ctrl (Windows) 또는 Meta (Mac) */
   ctrl?: boolean;
   shift?: boolean;
@@ -47,7 +52,8 @@ export const defaultShortcuts: [ShortcutDef, string][] = [
   [{ key: 'i', code: 'KeyI', ctrl: true }, 'format:italic'],
   [{ key: 'u', code: 'KeyU', ctrl: true }, 'format:underline'],
   [{ key: 'l', alt: true }, 'format:char-shape'],
-  [{ key: 'ㄹ', alt: true }, 'format:char-shape'],
+  // [doogle] 두벌식에서 L 자리는 'ㅣ' 다. 예전에는 'ㄹ'(F 자리)로 적혀 한글 자판의 Alt+L 은 안 되고 Alt+F 가 글자 모양을 열었다.
+  [{ key: 'ㅣ', alt: true }, 'format:char-shape'],
   [{ key: 't', alt: true }, 'format:para-shape'],
   [{ key: 'ㅅ', alt: true }, 'format:para-shape'],
   // [#3682] 개체 속성 — 커맨드(shortcutLabel 'P')는 정의돼 있었으나 단축키 매핑이
@@ -62,6 +68,11 @@ export const defaultShortcuts: [ShortcutDef, string][] = [
   // 쪽
   [{ key: 'f7' }, 'file:page-setup'],
 
+  // 개요 수준 (한컴 호환) — 숫자판 +/- 만. 글자판 +/- 는 아래 줌이다.
+  // [doogle] 차림표에는 Ctrl+Num -/+ 로 적혀 있었지만 매핑이 없어 숫자판도 줌으로 떨어졌다.
+  [{ key: '-', code: 'NumpadSubtract', physical: true, ctrl: true }, 'format:level-increase'],
+  [{ key: '+', code: 'NumpadAdd', physical: true, ctrl: true }, 'format:level-decrease'],
+
   // 줌
   [{ key: '=', ctrl: true }, 'view:zoom-in'],
   [{ key: '+', ctrl: true }, 'view:zoom-in'],
@@ -74,7 +85,9 @@ export const defaultShortcuts: [ShortcutDef, string][] = [
 
   // 검색
   [{ key: 'f', ctrl: true }, 'edit:find'],
+  [{ key: 'f2' }, 'edit:find'],              // 한컴
   [{ key: 'f2', ctrl: true }, 'edit:find-replace'],
+  [{ key: 'h', ctrl: true }, 'edit:find-replace'], // 한컴
   [{ key: 'l', ctrl: true }, 'edit:find-again'],
   [{ key: 'v', alt: true, shift: true }, 'edit:compare-documents'],
   [{ key: 'h', ctrl: true, shift: true }, 'edit:document-history'],
@@ -84,9 +97,11 @@ export const defaultShortcuts: [ShortcutDef, string][] = [
 
   // 입력
   [{ key: 'f10', alt: true }, 'insert:symbols'],
+  [{ key: 'f10', ctrl: true }, 'insert:symbols'], // 한컴의 원래 키
 
   // 쪽
   [{ key: 'enter', ctrl: true }, 'page:break'],
+  [{ key: 'j', ctrl: true }, 'page:break'], // 한컴
   [{ key: 'enter', ctrl: true, shift: true }, 'page:column-break'],
   [{ key: 'enter', ctrl: true, alt: true }, 'page:col-settings'],
 
@@ -129,9 +144,15 @@ export const defaultShortcuts: [ShortcutDef, string][] = [
   [{ key: 'ㅊ', alt: true, shift: true }, 'format:align-center'],
   [{ key: 'd', alt: true, shift: true }, 'format:align-distribute'], // 배분 정렬 (재매핑)
   [{ key: 'ㅇ', alt: true, shift: true }, 'format:align-distribute'],
+  // [doogle] 한컴의 원래 키도 받는다 — 데스크탑 앱에는 브라우저가 가져가는 키가 없다.
+  // (브라우저에서는 Ctrl+Shift+T 처럼 페이지에 오지 않는 키만 그대로 안 될 뿐이다.)
+  [{ key: 'r', ctrl: true, shift: true }, 'format:align-right'],
+  [{ key: 'c', ctrl: true, shift: true }, 'format:align-center'],
+  [{ key: 't', ctrl: true, shift: true }, 'format:align-distribute'],
 
   // 표
   [{ key: 'enter', alt: true }, 'table:insert-row-col'],
+  [{ key: 'insert', alt: true }, 'table:insert-row-col'], // 한컴의 원래 키
   [{ key: 'delete', alt: true }, 'table:delete-row-col'],
   [{ key: 'a', ctrl: true, shift: true }, 'table:block-avg'],
   [{ key: 'p', ctrl: true, shift: true }, 'table:block-product'],
@@ -156,10 +177,17 @@ export function matchShortcut(
     if (!def.ctrl && ctrlOrMeta) continue;
     if ((def.shift ?? false) !== e.shiftKey) continue;
     if ((def.alt ?? false) !== e.altKey) continue;
+    if (def.physical) {
+      if (def.code && eventCode === def.code.toLowerCase()) return cmdId;
+      continue;
+    }
     if (eventKey === def.key) return cmdId;
     // [doogle] 물리 키 보정은 key 가 라틴 글자가 아닐 때(IME 'Process', 한글 자모, macOS Option 기호)만.
     // 라틴 글자가 왔으면 그 글자가 사용자의 뜻이다 — Dvorak 의 Ctrl+X(물리 KeyB)가 굵게로 새지 않게.
-    if (def.code && !/^[a-z]$/.test(eventKey) && eventCode === def.code.toLowerCase()) return cmdId;
+    // code 를 적지 않은 글자 단축키도 같은 자리의 물리 키로 보정한다 — 한글 조합 중의 Ctrl+S·Ctrl+F 등이
+    // 'Process' 로 와서 소리 없이 버려지던 것을 막는다(예전에는 code 를 적은 몇 개만 됐다).
+    const code = def.code ?? (/^[a-z]$/.test(def.key) ? `key${def.key}` : undefined);
+    if (code && !/^[a-z]$/.test(eventKey) && eventCode === code.toLowerCase()) return cmdId;
   }
   return null;
 }

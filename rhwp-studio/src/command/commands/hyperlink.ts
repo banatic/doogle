@@ -8,7 +8,7 @@ export const hyperlinkCommand: CommandDef = {
   id: 'insert:hyperlink',
   label: t('command.insert.hyperlink.label'),
   icon: 'icon-hyperlink',
-  shortcutLabel: 'Ctrl+K+H',
+  shortcutLabel: 'Ctrl+K,H',
   opensDialog: true,
   canExecute: ctx => ctx.hasDocument && ctx.isEditable && !ctx.isFormMode
     && !ctx.inCellSelectionMode && !ctx.inPictureObjectSelection && !ctx.inTableObjectSelection,

@@ -260,7 +260,7 @@ export const insertCommands: CommandDef[] = [
     id: 'insert:field',
     opensDialog: true,
     label: t('command.insert.field.label'),
-    shortcutLabel: 'Ctrl+K+E',
+    shortcutLabel: 'Ctrl+K,E',
     canExecute: (ctx) => ctx.hasDocument && !ctx.isFormMode,
     // 이름·안내문·메모 등을 매개변수로 받으면 대화상자 없이 캐럿 위치에 바로 넣는다.
     runsWithoutDialog: (params) => hasFieldInsertParams(params),
@@ -327,6 +327,7 @@ export const insertCommands: CommandDef[] = [
     id: 'insert:footnote',
     label: t('command.insert.footnote.label'),
     icon: 'icon-footnote',
+    shortcutLabel: 'Ctrl+M,N',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       insertNote(services, 'footnote');

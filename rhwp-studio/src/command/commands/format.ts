@@ -152,7 +152,7 @@ export const formatCommands: CommandDef[] = [
   {
     id: 'format:char-ratio-decrease',
     label: t('command.format.charRatioDecrease.registryLabel'),
-    shortcutLabel: 'Shift+Alt+J',
+    shortcutLabel: 'Alt+Shift+J',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       services.getInputHandler()?.adjustCharRatio(-1);
@@ -162,7 +162,7 @@ export const formatCommands: CommandDef[] = [
   {
     id: 'format:char-ratio-increase',
     label: t('command.format.charRatioIncrease.registryLabel'),
-    shortcutLabel: 'Shift+Alt+K',
+    shortcutLabel: 'Alt+Shift+K',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       services.getInputHandler()?.adjustCharRatio(1);
@@ -172,7 +172,7 @@ export const formatCommands: CommandDef[] = [
   {
     id: 'format:char-spacing-decrease',
     label: t('command.format.charSpacingDecrease.registryLabel'),
-    shortcutLabel: 'Shift+Alt+N',
+    shortcutLabel: 'Alt+Shift+N',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       services.getInputHandler()?.adjustCharSpacing(-1);
@@ -182,7 +182,7 @@ export const formatCommands: CommandDef[] = [
   {
     id: 'format:char-spacing-increase',
     label: t('command.format.charSpacingIncrease.registryLabel'),
-    shortcutLabel: 'Shift+Alt+W',
+    shortcutLabel: 'Alt+Shift+W',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       services.getInputHandler()?.adjustCharSpacing(1);
@@ -337,6 +337,7 @@ export const formatCommands: CommandDef[] = [
     id: 'format:para-num-shape',
     opensDialog: true,
     label: t('command.format.paraNumShape.label'),
+    shortcutLabel: 'Ctrl+K,N',
     canExecute: (ctx) => ctx.hasDocument,
     execute(services) {
       const ih = services.getInputHandler();

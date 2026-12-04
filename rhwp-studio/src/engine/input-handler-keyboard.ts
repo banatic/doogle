@@ -9,6 +9,7 @@ import {
   resolveCellBlockCtrlShiftS,
   resolveCellBlockLetterShortcut,
 } from '@/command/contextual-shortcut';
+import { chordPrefixForCtrlKey, isModifierOnlyKey, resolveChord } from '@/command/chord-map';
 import * as _connector from './input-handler-connector';
 import {
   detectPlatformKind,
@@ -529,54 +530,6 @@ export async function writeImageToClipboard(
   await navigator.clipboard.write([item]);
 }
 
-/** 코드 단축키 → 커맨드 ID 매핑 (Ctrl+K,? 형태) */
-const chordMapK: Record<string, string> = {
-  h: 'insert:hyperlink',
-  ㅗ: 'insert:hyperlink', // 한글 IME 상태
-  b: 'insert:bookmark',
-  ㅠ: 'insert:bookmark', // 한글 IME 상태
-  n: 'format:para-num-shape',
-  ㅜ: 'format:para-num-shape', // 한글 IME 상태
-};
-
-/** 코드 단축키 → 커맨드 ID 매핑 (Ctrl+M,? 형태)
- *
- * 한컴 표준 영역 영역 Ctrl+N 영역 영역 chord 시작 영역 영역 Chrome 영역 영역 reserved shortcut
- * (새 창) 영역 영역 JS 차단 불가 영역 영역 Ctrl+M 영역 영역 변경 (PR #786 후속 정정).
- */
-const chordMapM: Record<string, string> = {
-  a: 'table:split',   // 한컴 Ctrl+N,A — Chrome 이 Ctrl+N 을 차단해 Ctrl+M 계열로 이관
-  ㅁ: 'table:split',  // 한글 IME
-  z: 'table:attach',  // 한컴 Ctrl+N,Z
-  ㅋ: 'table:attach', // 한글 IME
-  n: 'insert:footnote',
-  ㅜ: 'insert:footnote', // 한글 IME
-  s: 'page:hide',
-  ㄴ: 'page:hide', // 한글 IME
-  m: 'insert:equation',
-  ㅡ: 'insert:equation', // 한글 IME
-};
-
-/** 코드 단축키 → 커맨드 ID 매핑 (Alt+V,? 형태 — 보기 메뉴) */
-const chordMapV: Record<string, string> = {
-  t: 'view:border-transparent',
-  ㅅ: 'view:border-transparent', // 한글 IME
-};
-
-/** 코드 단축키 → 커맨드 ID 매핑 (Ctrl+G,? 형태 — 보기/조판 메뉴) */
-const chordMapG: Record<string, string> = {
-  c: 'view:ctrl-mark',        // 조판 부호
-  ㅊ: 'view:ctrl-mark',       // 한글 IME
-  t: 'view:para-mark',        // 문단 부호
-  ㅅ: 'view:para-mark',       // 한글 IME
-  p: 'view:zoom-fit-page',    // 쪽 맞춤
-  ㅍ: 'view:zoom-fit-page',   // 한글 IME
-  w: 'view:zoom-fit-width',   // 폭 맞춤
-  ㅈ: 'view:zoom-fit-width',  // 한글 IME
-  q: 'view:zoom-100',         // 100%
-  ㅂ: 'view:zoom-100',        // 한글 IME
-};
-
 /**
  * PgUp/PgDn 처리 — 화면을 쪽 단위로 옮기고, 캐럿을 **화면상 같은 자리**에 남긴다.
  *
@@ -743,46 +696,17 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
   // 물리 입력까지 억제 상태가 새지 않게 한다. 현재 S/M이면 아래 resolver가 다시 arm한다.
   this._cellBlockLetterImeGuard?.reset();
 
-  // ─── 1. 코드 단축키 2번째 키 처리 (Ctrl+K → ? / Ctrl+M → ?) ───
-  if (this._pendingChordK) {
-    this._pendingChordK = false;
-    const key = e.key.toLowerCase();
-    const cmdId = chordMapK[key];
+  // ─── 1. 코드 단축키 2번째 키 처리 (Ctrl+K → ? / Ctrl+M → ? / Ctrl+G → ? / Alt+V → ?) ───
+  // 둘째 키는 물리 키로 푼다(chord-map.ts) — 한글 자판에서는 e.key 가 'Process' 로 온다.
+  // 수정자만 눌린 keydown(Shift 를 먼저 누르는 경우 등)은 기다림을 깨지 않는다.
+  if (this._pendingChord && !isModifierOnlyKey(e)) {
+    const prefix = this._pendingChord;
+    this._pendingChord = null;
+    const cmdId = resolveChord(prefix, e);
     if (cmdId && this.dispatcher) {
-      e.preventDefault();
-      this.dispatcher.dispatch(cmdId);
-      return;
-    }
-  }
-  // 한글 IME 조합 중이면 e.key 가 'Process' 라 여기서 chord 를 판별할 수 없다.
-  // flag 를 소모하지 않고 아래 IME 전용 분기(e.code 기반)로 넘긴다 — 종전에는
-  // 여기서 flag 를 지워 버려 IME 분기가 도달 불가였다. (M chord 만 IME 전용
-  // 분기를 갖고 있어 예외도 M 에만 둔다 — K/V/G 는 IME 경로 자체가 없다.)
-  if (this._pendingChordM && !(e.isComposing || e.keyCode === 229)) {
-    this._pendingChordM = false;
-    const key = e.key.toLowerCase();
-    const cmdId = chordMapM[key];
-    if (cmdId && this.dispatcher) {
-      e.preventDefault();
-      this.dispatcher.dispatch(cmdId);
-      return;
-    }
-  }
-  if (this._pendingChordV) {
-    this._pendingChordV = false;
-    const key = e.key.toLowerCase();
-    const cmdId = chordMapV[key];
-    if (cmdId && this.dispatcher) {
-      e.preventDefault();
-      this.dispatcher.dispatch(cmdId);
-      return;
-    }
-  }
-  if (this._pendingChordG) {
-    this._pendingChordG = false;
-    const key = e.key.toLowerCase();
-    const cmdId = chordMapG[key];
-    if (cmdId && this.dispatcher) {
+      // IME 가 가져간 키는 keydown 을 막아도 조합·입력 이벤트가 뒤따른다 — 그 한 조합을 문서 입력에서 떼어 낸다.
+      // 이미 조합 중이면 건드리지 않는다(진행 중인 글자의 상태를 지우게 된다).
+      if (!this.isComposing) this._cellBlockLetterImeGuard?.arm(e);
       e.preventDefault();
       this.dispatcher.dispatch(cmdId);
       return;
@@ -850,35 +774,21 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
 
   // IME 조합 중 처리 (한국어 IME에서 e.key는 항상 'Process'이므로 e.code로 판별)
   if (e.isComposing || e.keyCode === 229) {
-    // [PR #786 후속] Ctrl+M chord 1번째/2번째 키 영역 영역 IME 합성 중 영역 영역도 활성화.
-    // 한글 IME 영역 영역 e.key === 'Process' 영역 영역, e.code (KeyM/KeyN/KeyS/KeyF/KeyK 등) 영역 영역 판별.
-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.code === 'KeyM') {
-      e.preventDefault();
-      this._pendingChordM = true;
-      return;
-    }
-    // chord 2번째 키 — _pendingChordM 활성화 시 e.code 영역 영역 chordMapM lookup
-    if (this._pendingChordM) {
-      this._pendingChordM = false;
-      const codeToKey: Record<string, string> = {
-        KeyM: 'm', KeyN: 'n', KeyS: 's', KeyF: 'f', KeyK: 'k',
-        KeyA: 'a', KeyZ: 'z', // 표 나누기/붙이기 (Ctrl+M,A / Ctrl+M,Z)
-      };
-      const key = codeToKey[e.code];
-      if (key && this.dispatcher) {
-        const cmdId = chordMapM[key];
-        if (cmdId) {
-          e.preventDefault();
-          this.dispatcher.dispatch(cmdId);
-          return;
-        }
+    // 조합 중의 코드 단축키 머리 키(Ctrl+K/M/N/G) — e.key 는 'Process' 라 물리 키로 본다.
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+      const prefix = chordPrefixForCtrlKey(e);
+      if (prefix) {
+        e.preventDefault();
+        this._pendingChord = prefix;
+        return;
       }
     }
     // 조합 중에도 e.code로 판별 가능한 기본 Ctrl/Meta 단축키는 일반 경로와 같은 dispatcher로 보낸다.
     // Ctrl+M chord는 위에서 먼저 소비하고, 매칭되지 않는 키는 기존 조합 처리로 계속 진행한다.
     if ((e.ctrlKey || e.metaKey) && this.dispatcher) {
       const cmdId = matchShortcut(e, defaultShortcuts);
-      if (cmdId) {
+      // 되돌리기·다시 실행은 조합 중에 보내지 않는다 — 조합 글자의 기준 자리가 기록과 어긋난다.
+      if (cmdId && cmdId !== 'edit:undo' && cmdId !== 'edit:redo') {
         e.preventDefault();
         if (cmdId === 'edit:delete' && this.cursor.isInCellSelectionMode() && e.ctrlKey && !e.metaKey) {
           if (!this.cursor.isProtectedCellSelectionMode()) {
@@ -1424,7 +1334,7 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
     // Alt+V → Chord 대기 (보기 메뉴 단축키, 한컴 Alt+V,T 계승)
     if ((e.key === 'v' || e.key === 'V' || e.key === 'ㅍ') && !e.shiftKey && !e.ctrlKey) {
       e.preventDefault();
-      this._pendingChordV = true;
+      this._pendingChord = 'V';
       return;
     }
     const cmdId = matchShortcut(e, defaultShortcuts);
@@ -1678,23 +1588,16 @@ export function handleCtrlKey(this: any, e: KeyboardEvent): void {
     }
   }
 
-  // ─── 코드 단축키 1번째 키 (Ctrl+K / Ctrl+M) ───
-  if ((e.key === 'k' || e.key === 'K' || e.key === 'ㅏ') && !e.shiftKey && !e.altKey) {
-    e.preventDefault();
-    this._pendingChordK = true;
-    return;
-  }
-  // [PR #786 후속] Ctrl+N 영역 영역 Chrome reserved shortcut (새 창) 영역 영역 JS 차단 불가
-  // 영역 영역 Ctrl+M 영역 영역 chord 1번째 키 영역 영역 변경.
-  if ((e.key === 'm' || e.key === 'M' || e.key === 'ㅡ') && !e.shiftKey && !e.altKey) {
-    e.preventDefault();
-    this._pendingChordM = true;
-    return;
-  }
-  if ((e.key === 'g' || e.key === 'G' || e.key === 'ㅎ') && !e.shiftKey && !e.altKey) {
-    e.preventDefault();
-    this._pendingChordG = true;
-    return;
+  // ─── 코드 단축키 1번째 키 (Ctrl+K / Ctrl+M / Ctrl+G) ───
+  // Ctrl+N 은 한컴의 원래 머리 키다. 브라우저는 이 키(새 창)를 페이지에 주지 않아 Ctrl+M 으로 옮겼지만,
+  // 데스크탑 앱에는 그대로 들어오므로 같은 표로 받는다.
+  if (!e.shiftKey && !e.altKey) {
+    const prefix = chordPrefixForCtrlKey(e);
+    if (prefix) {
+      e.preventDefault();
+      this._pendingChord = prefix;
+      return;
+    }
   }
 
   // 커맨드 시스템에 없는 직접 처리 (Ctrl/Cmd+Backspace, Ctrl+Home/End, Ctrl/Cmd+Arrow 등)

@@ -24,6 +24,7 @@ import { Ribbon } from './ribbon';
 import { StatusAddons } from './status';
 import { installWindowControls, markDragRegion } from './window-controls';
 import { guardedSave, installCloseGuard } from './close-guard';
+import { installKeyFallback } from './key-fallback';
 import { installNativeSavePicker } from './native-file.ts';
 import { installUpdater } from './updater';
 import { askDefaultAppOnce } from './default-app-ask';
@@ -276,6 +277,8 @@ export function mountShell(): void {
   state = { ribbon, status, backstage, quick, host: null };
   // 창 닫기 → 저장 안 한 문서 확인(데스크탑 전용) + 저장 앞 검토 확인
   installCloseGuard();
+  // 아무도 받지 않은 저장·찾기·인쇄 키를 커맨드로 보내고, 데스크탑 WebView 의 기본 키(새로 고침 등)를 막는다
+  installKeyFallback({ desk: isDesk(), run: (id) => (id === 'file:save' ? (void guardedSave(), true) : run(id)) });
   // 「다른 이름으로 저장」의 대화상자를 OS 것으로 — 고른 경로에 직접 쓴다(데스크탑 전용)
   installNativeSavePicker();
 
