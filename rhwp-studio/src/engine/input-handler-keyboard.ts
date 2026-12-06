@@ -868,10 +868,9 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
       const hfPage = this.cursor.rect?.pageIndex ?? 0;
       this.cursor.exitHeaderFooterMode();
       emitHeaderFooterModeChanged(this.eventBus, this.cursor);
-      // [doogle] 한컴처럼 들어가기 전 본문 자리로 돌아간다(exitHeaderFooterMode 가 되살림). 그 자리가 지금 보던
-      // 쪽이 아니면 화면이 튀지 않게 종전처럼 이 쪽 본문 첫 자리로 간다.
-      const restoredPage = this.cursor.rect?.pageIndex;
-      if (restoredPage === hfPage) {
+      // [doogle] 한컴처럼 들어가기 전 본문 자리로 돌아간다(exitHeaderFooterMode 가 되살림). 머리말은 구역 첫 쪽에서
+      // 대표 편집하므로(#4121) 3쪽에서 들어가도 1쪽으로 옮겨 간다 — 나올 때 1쪽 본문 첫 자리로 가면 보던 자리를 잃었다.
+      if (this.cursor.hasRestoredBodyPosition()) {
         this.afterEdit();
         this.textarea?.focus();
         return;

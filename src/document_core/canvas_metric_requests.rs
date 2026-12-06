@@ -1,6 +1,7 @@
 //! Bounded source-side preparation. No font I/O and no paint-time document scan.
 use super::DocumentCore;
-use crate::model::{control::Control, paragraph::Paragraph, shape::ShapeObject};
+use crate::model::{control::Control, paragraph::{LineSeg, Paragraph}, shape::ShapeObject};
+use crate::renderer::composer::ComposedTextRun;
 use crate::renderer::{
     canvas_text_font::CanvasTextFont,
     composer::compose_paragraph_for_metric_requests,
@@ -69,9 +70,170 @@ struct MemoRun {
 pub(super) struct RunMemo {
     runs: HashMap<u64, Vec<MemoRun>>,
     text_bytes: usize,
+    /// [doogle] 개체 없는 문단의 구성 결과(측정 요청에 쓰는 글 조각). 문단 구성은 문단 값만의 함수라,
+    /// 구성에 쓰이는 값이 모두 같으면 다시 구성하지 않는다 — 큰 문서에서 글자 하나 칠 때마다
+    /// 문서 전체를 다시 구성하던 비용(110쪽 약 30ms)이 편집한 문단 하나로 준다.
+    paras: HashMap<u64, Vec<MemoPara>>,
+    para_bytes: usize,
+    /// 직전 수집에서 (보관소에서 꺼낸 문단 수, 새로 구성한 문단 수, 보관하지 않는 문단 수).
+    pub(super) para_last: (usize, usize, usize),
     round: u64,
     /// 직전 수집에서 (보관소에서 꺼낸 글 조각 수, 새로 판정한 글 조각 수).
     pub(super) last: (usize, usize),
+}
+
+/// [doogle] 문단 구성에 들어가는 값(개체·필드·표시 없는 문단만 보관한다). 줄 정보는 쪽 안 세로 자리
+/// (`vertical_pos`)를 빼고 견준다 — 앞 문단에서 줄이 늘어도 뒤 문단의 글 조각은 그대로다.
+struct ParaKey {
+    text: Box<str>,
+    char_offsets: Vec<u32>,
+    char_shapes: Vec<(u32, u32)>,
+    line_segs: Vec<LineSeg>,
+    literal_figure_spaces: Vec<usize>,
+    hwp3_saved_space_corrections: Vec<(u32, i16)>,
+    layout_space_metrics: Vec<(u32, crate::model::paragraph::SpaceMetric)>,
+    tab_extended: Vec<[u16; 7]>,
+    source_line_seg_vertical_pos: Option<Vec<i32>>,
+    layout_cell_grid: Option<crate::model::paragraph::CellGrid>,
+    nb_space_control_indices: Option<Vec<usize>>,
+    scalars: [u64; 4],
+}
+
+fn para_scalars(p: &Paragraph) -> [u64; 4] {
+    [
+        (p.char_count as u64) | ((p.control_mask as u64) << 32),
+        (p.para_shape_id as u64)
+            | ((p.style_id as u64) << 16)
+            | ((p.raw_break_type as u64) << 24)
+            | ((p.hwpx_axis_shift as u64) << 32),
+        p.layout_only_fill_lines as u64,
+        (p.page_break_synthesized as u64)
+            | ((p.layout_object_projection as u64) << 1)
+            | ((p.layout_float_band as u64) << 2)
+            | ((p.layout_rebased_body_axis as u64) << 3)
+            | ((p.has_para_text as u64) << 4)
+            | ((p.stored_text_partition_dirty as u64) << 5)
+            | ((p.cell_format_vpos_dirty as u64) << 6)
+            | ((p.char_count_msb as u64) << 7),
+    ]
+}
+
+fn line_seg_same_but_vpos(a: &LineSeg, b: &LineSeg) -> bool {
+    let mut a = a.clone();
+    a.vertical_pos = b.vertical_pos;
+    a == *b
+}
+
+impl ParaKey {
+    /// 보관해도 되는 문단인가 — 개체·필드·표시가 있으면 구성이 문단 밖 값(번호·필드 값 등)에 기댄다.
+    fn eligible(p: &Paragraph) -> bool {
+        p.controls.is_empty()
+            && p.range_tags.is_empty()
+            && p.field_ranges.is_empty()
+            && p.orphan_field_ends.is_empty()
+            && p.title_marks.is_empty()
+            && p.markpen_marks.is_empty()
+            && p.layout_field_values.is_empty()
+            && p.numbering_restart.is_none()
+    }
+    fn hash(p: &Paragraph) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        p.text.hash(&mut h);
+        p.para_shape_id.hash(&mut h);
+        for c in &p.char_shapes {
+            (c.start_pos, c.char_shape_id).hash(&mut h);
+        }
+        h.finish()
+    }
+    fn of(p: &Paragraph) -> Self {
+        Self {
+            text: p.text.as_str().into(),
+            char_offsets: p.char_offsets.clone(),
+            char_shapes: p.char_shapes.iter().map(|c| (c.start_pos, c.char_shape_id)).collect(),
+            line_segs: p.line_segs.clone(),
+            literal_figure_spaces: p.literal_figure_spaces.clone(),
+            hwp3_saved_space_corrections: p.hwp3_saved_space_corrections.clone(),
+            layout_space_metrics: p.layout_space_metrics.clone(),
+            tab_extended: p.tab_extended.clone(),
+            source_line_seg_vertical_pos: p.source_line_seg_vertical_pos.clone(),
+            layout_cell_grid: p.layout_cell_grid,
+            nb_space_control_indices: p.nb_space_control_indices.clone(),
+            scalars: para_scalars(p),
+        }
+    }
+    fn matches(&self, p: &Paragraph) -> bool {
+        *self.text == *p.text
+            && self.scalars == para_scalars(p)
+            && self.char_offsets == p.char_offsets
+            && self.char_shapes.len() == p.char_shapes.len()
+            && self
+                .char_shapes
+                .iter()
+                .zip(&p.char_shapes)
+                .all(|(a, b)| a.0 == b.start_pos && a.1 == b.char_shape_id)
+            && self.line_segs.len() == p.line_segs.len()
+            && self
+                .line_segs
+                .iter()
+                .zip(&p.line_segs)
+                .all(|(a, b)| line_seg_same_but_vpos(b, a))
+            && self.literal_figure_spaces == p.literal_figure_spaces
+            && self.hwp3_saved_space_corrections == p.hwp3_saved_space_corrections
+            && self.layout_space_metrics == p.layout_space_metrics
+            && self.tab_extended == p.tab_extended
+            && self.source_line_seg_vertical_pos == p.source_line_seg_vertical_pos
+            && self.layout_cell_grid == p.layout_cell_grid
+            && self.nb_space_control_indices == p.nb_space_control_indices
+    }
+}
+
+struct MemoPara {
+    key: ParaKey,
+    /// 측정 요청을 낼 글 조각(표식·겹침·표시 글·막힌 조각은 이미 뺐다).
+    runs: Arc<[ComposedTextRun]>,
+    used: u64,
+}
+
+/// 문단의 측정 대상 글 조각을 구성한다.
+fn metric_runs(para: &Paragraph) -> Vec<ComposedTextRun> {
+    let mut out = Vec::new();
+    for line in compose_paragraph_for_metric_requests(para).lines {
+        for run in line.runs {
+            // Markers/overlap have their own paint contracts, not ordinary text.
+            if run.footnote_marker.is_some()
+                || run.char_overlap.is_some()
+                || run.display_text.is_some()
+                || run.supplemental_metrics_blocked
+            {
+                continue;
+            }
+            out.push(run);
+        }
+    }
+    out
+}
+
+impl RunMemo {
+    fn para_runs(&mut self, para: &Paragraph) -> Arc<[ComposedTextRun]> {
+        if !ParaKey::eligible(para) {
+            self.para_last.2 += 1;
+            return metric_runs(para).into();
+        }
+        let round = self.round;
+        let bucket = self.paras.entry(ParaKey::hash(para)).or_default();
+        if let Some(held) = bucket.iter_mut().find(|held| held.key.matches(para)) {
+            held.used = round;
+            self.para_last.0 += 1;
+            return Arc::clone(&held.runs);
+        }
+        self.para_last.1 += 1;
+        let runs: Arc<[ComposedTextRun]> = metric_runs(para).into();
+        if self.para_bytes + para.text.len() <= MAX_MEMO_TEXT_BYTES {
+            self.para_bytes += para.text.len();
+            bucket.push(MemoPara { key: ParaKey::of(para), runs: Arc::clone(&runs), used: round });
+        }
+        runs
+    }
 }
 
 /// 보관하는 글의 상한. 넘치는 글 조각은 보관하지 않고 매번 새로 판정한다.
@@ -81,11 +243,19 @@ impl RunMemo {
     fn begin(&mut self) {
         self.round = self.round.wrapping_add(1);
         self.last = (0, 0);
+        self.para_last = (0, 0, 0);
     }
 
     /// 이번 수집에서 쓰이지 않은 글 조각은 문서에 더는 없다.
     fn finish(&mut self) {
         let round = self.round;
+        let mut pbytes = 0;
+        self.paras.retain(|_, bucket| {
+            bucket.retain(|held| held.used == round);
+            pbytes += bucket.iter().map(|held| held.key.text.len()).sum::<usize>();
+            !bucket.is_empty()
+        });
+        self.para_bytes = pbytes;
         let mut bytes = 0;
         self.runs.retain(|_, bucket| {
             bucket.retain(|held| held.used == round);
@@ -206,28 +376,22 @@ impl Collector<'_> {
     fn paragraphs(&mut self, paragraphs: &[Paragraph], depth: usize) -> Result<(), MetricError> {
         for para in paragraphs {
             self.budget(1 + para.text.len() + para.controls.len(), depth)?;
-            for line in compose_paragraph_for_metric_requests(para).lines {
-                for run in line.runs {
-                    // Markers/overlap have their own paint contracts, not ordinary text.
-                    if run.footnote_marker.is_some()
-                        || run.char_overlap.is_some()
-                        || run.display_text.is_some()
-                        || run.supplemental_metrics_blocked
-                    {
-                        continue;
-                    }
-                    let mut style = run.text_style(&self.core.styles);
-                    style.supplemental_metrics = None;
-                    match self.memo.as_deref_mut() {
-                        Some(memo) => {
-                            for request in memo.requests(&run.text, &style)?.iter() {
-                                self.admit(request.clone(), &style)?;
-                            }
+            let runs: Arc<[ComposedTextRun]> = match self.memo.as_deref_mut() {
+                Some(memo) => memo.para_runs(para),
+                None => metric_runs(para).into(),
+            };
+            for run in runs.iter() {
+                let mut style = run.text_style(&self.core.styles);
+                style.supplemental_metrics = None;
+                match self.memo.as_deref_mut() {
+                    Some(memo) => {
+                        for request in memo.requests(&run.text, &style)?.iter() {
+                            self.admit(request.clone(), &style)?;
                         }
-                        None => run_requests(&run.text, &style, |request| {
-                            self.admit(request, &style)
-                        })?,
                     }
+                    None => run_requests(&run.text, &style, |request| {
+                        self.admit(request, &style)
+                    })?,
                 }
             }
             for control in &para.controls {
@@ -547,5 +711,42 @@ mod run_memo_tests {
         let started = std::time::Instant::now();
         let scanned = core.collect_requests(None).unwrap().len();
         eprintln!("보관소 없이: {:?} 요청 {scanned}", started.elapsed());
+    }
+
+    /// [doogle] 문단 구성 보관소를 써도 편집(글 넣기·문단 나누기·글자 모양 바꾸기) 뒤 요청이 전체 다시 구성과 같다.
+    #[test]
+    fn paragraph_memo_matches_full_scan_after_edits() {
+        let mut core = sample();
+        core.collect_canvas_metric_requests(CTX).unwrap();
+        let para = core.document.sections[0]
+            .paragraphs
+            .iter()
+            .position(|p| p.controls.is_empty() && p.text.chars().count() > 10)
+            .unwrap();
+        core.insert_text_native(0, para, 2, "\u{2603}xyz").unwrap();
+        let a = core.collect_canvas_metric_requests(CTX).unwrap();
+        assert_eq!(keys(&a), plain(&core));
+        core.split_paragraph_native(0, para, 4, None).unwrap();
+        let b = core.collect_canvas_metric_requests(CTX).unwrap();
+        assert_eq!(keys(&b), plain(&core));
+        core.apply_char_format_native(0, para + 1, 0, 3, r#"{"bold":true,"fontSize":2400}"#)
+            .unwrap();
+        let c = core.collect_canvas_metric_requests(CTX).unwrap();
+        assert_eq!(keys(&c), plain(&core));
+        let held: usize = core
+            .canvas_metrics
+            .as_ref()
+            .unwrap()
+            .run_memo
+            .paras
+            .values()
+            .map(|b| b.len())
+            .sum();
+        assert!(held > 10, "개체 없는 문단은 보관된다: {held}");
+        let again = core.collect_canvas_metric_requests(CTX).unwrap();
+        assert_eq!(keys(&again), keys(&c));
+        let pl = core.canvas_metrics.as_ref().unwrap().run_memo.para_last;
+        assert_eq!(pl.1, 0, "바뀐 것이 없으면 문단을 다시 구성하지 않는다: {pl:?}");
+        assert!(pl.0 > pl.2, "고친 문단도 보관된다: {pl:?}");
     }
 }

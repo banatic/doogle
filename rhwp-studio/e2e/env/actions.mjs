@@ -2,7 +2,7 @@
 // 판정은 화면 픽셀(자홍색 견본 그림의 경계 상자, 앞뒤 캡처 차이)로 한다. 앱 좌표 공식은 쓰지 않는다.
 import {
   Checks, PIC_H, PIC_W, TOL, applyZoom, assertEditorAt, capture, currentZoom, diffBox, drag, fmtBox, handleCenters,
-  healthy, inPage, listObjects, magentaBox, pageAtClient, pickImage, pickShape, pointIn, rectOf, saveShot,
+  healthy, inPage, listObjects, magentaBox, pageAtClient, pickImage, press, pickShape, pointIn, rectOf, saveShot,
   selectedRef, settle, sleep, undo, visiblePageRegion, waitFor,
 } from './lib.mjs';
 
@@ -467,5 +467,173 @@ export async function shapeBesideText({ ed, tag }) {
   if (c.fails.length) { await saveShot(base, `${tag}-beside-base`); await saveShot(png, `${tag}-beside`); }
   if (made) await undo(ed);
   c.ok((await shapeCount(ed)) === n0, '되돌리기로 도형이 없어져야 한다');
+  c.done();
+}
+
+// ─── 7~9. 글·머리말 (그림·도형 밖 기능을 같은 조건으로 훑는다) ─────────────
+
+/** 쪽 좌표 → 화면 좌표(누를 자리를 고르는 데만 쓴다; 판정은 엔진 상태·스크롤·화면 픽셀). */
+async function pageToClient(ed, page, x, y) {
+  return inPage(ed, (ih, wasm, a) => {
+    const sc = ih.container.querySelector('#scroll-content');
+    const r = sc.getBoundingClientRect();
+    const z = ih.viewportManager.getZoom();
+    return {
+      x: r.left + ih.virtualScroll.getPageLeftResolved(a.page, sc.clientWidth) + a.x * z,
+      y: r.top + ih.virtualScroll.getPageOffset(a.page) + a.y * z,
+    };
+  }, { page, x, y });
+}
+
+/** 화면에 보이는 쪽에서 글이 있는 줄 하나(엔진 문단·쪽 좌표). */
+async function visibleTextLine(ed, vis, needText = true) {
+  const page = await pageAtClient(ed, { x: (vis.region.left + vis.region.right) / 2, y: (vis.region.top + vis.region.bottom) / 2 });
+  return inPage(ed, (ih, wasm, a) => {
+    const z = ih.viewportManager.getZoom();
+    const sc = ih.container.querySelector('#scroll-content');
+    const r = sc.getBoundingClientRect();
+    const n = wasm.getParagraphCount ? wasm.getParagraphCount(0) : 400;
+    for (let p = 0; p < n; p++) {
+      let text = '';
+      try { text = wasm.getTextRange(0, p, 0, 40); } catch { break; }
+      if (a.needText && !text.startsWith('Line')) continue;
+      const rc = wasm.getCursorRect(0, p, 0);
+      if (rc.pageIndex !== a.page) continue;
+      const y = r.top + ih.virtualScroll.getPageOffset(rc.pageIndex) + (rc.y + rc.height / 2) * z;
+      if (y < a.top + 30 || y > a.bottom - 30) continue;
+      const end = wasm.getCursorRect(0, p, text.length);
+      const left = r.left + ih.virtualScroll.getPageLeftResolved(rc.pageIndex, sc.clientWidth);
+      return { para: p, text, page: rc.pageIndex, y, x0: left + rc.x * z, x1: left + end.x * z, h: rc.height * z };
+    }
+    return null;
+  }, { page, top: vis.region.top, bottom: vis.region.bottom, needText });
+}
+
+async function caretInfo(ed) {
+  return inPage(ed, (ih) => {
+    const r = ih.cursor.getRect();
+    const pos = ih.cursor.getPosition();
+    return { page: r?.pageIndex, para: pos.paragraphIndex, off: pos.charOffset, hf: ih.cursor.isInHeaderFooter(), sel: ih.cursor.hasSelection() };
+  });
+}
+
+/** 7. 보이는 글줄 끝을 눌러 타자 — 캐럿이 그 줄로, 글자가 그 문단에, 화면은 그대로. */
+export async function clickAndType({ ed }) {
+  const c = new Checks();
+  const vis = await visiblePageRegion(ed);
+  const line = (await visibleTextLine(ed, vis)) ?? (await visibleTextLine(ed, vis, false));
+  if (!line) throw new Error('보이는 쪽에 글줄이 없다');
+  const P = { x: Math.round(line.x1 + 30), y: Math.round(line.y) };
+  await assertEditorAt(ed, P, '누를 자리');
+  await guardScroll(ed, c, '글줄 누르기', async () => { await ed.page.mouse.click(P.x, P.y); await settle(ed, 250); });
+  const k = await caretInfo(ed);
+  c.ok(k.para === line.para && k.off === line.text.length, `누른 줄 끝에 캐럿: 기대 문단 ${line.para}/${line.text.length}, 실제 ${k.para}/${k.off}`);
+  c.ok(k.page === line.page, `캐럿이 누른 쪽에: ${k.page} ≠ ${line.page}`);
+  await guardScroll(ed, c, '타자', async () => { await ed.page.keyboard.type('QZ', { delay: 30 }); await settle(ed, 300); });
+  const t = await inPage(ed, (ih, wasm, p) => wasm.getTextRange(0, p, 0, 60), line.para);
+  c.ok(t === `${line.text}QZ`, `친 글자가 누른 문단 끝에: ${JSON.stringify(t)}`);
+  await guardScroll(ed, c, '되돌리기(타자)', async () => { await undo(ed); });
+  const t2 = await inPage(ed, (ih, wasm, p) => wasm.getTextRange(0, p, 0, 60), line.para);
+  c.ok(t2 === line.text, `되돌리면 원래 글: ${JSON.stringify(t2)}`);
+  c.done();
+}
+
+/** 8. 보이는 글줄을 끌어 고르기 — 고른 글이 끈 범위, 화면은 그대로, 선택 상자가 그 줄 위에. */
+export async function dragSelectText({ ed }) {
+  const c = new Checks();
+  const vis = await visiblePageRegion(ed);
+  const line = await visibleTextLine(ed, vis);
+  if (!line) { console.log('      [건너뜀] 보이는 쪽에 글줄이 없다(확대가 커서 빈 줄만 보임)'); c.done(); return; }
+  const a = { x: Math.round(line.x0 - 2), y: Math.round(line.y) };
+  const b = { x: Math.round(line.x1 + 2), y: Math.round(line.y) };
+  await guardScroll(ed, c, '글 끌어 고르기', async () => { await drag(ed, a, b, 8); await settle(ed, 300); });
+  const s = await inPage(ed, (ih) => {
+    const sel = ih.cursor.getSelectionOrdered?.() ?? ih.cursor.getSelection?.();
+    const rects = [...document.querySelectorAll('.selection-highlight, .selection-rect, [data-selection-rect]')].map((e) => e.getBoundingClientRect()).filter((r) => r.width > 0);
+    return { has: ih.cursor.hasSelection(), sel: sel && JSON.parse(JSON.stringify(sel)), rects: rects.map((r) => ({ top: r.top, bottom: r.bottom, left: r.left, right: r.right })) };
+  });
+  c.ok(s.has, '선택이 생겨야 한다');
+  const st = s.sel?.start ?? s.sel?.[0]; const en = s.sel?.end ?? s.sel?.[1];
+  if (st && en) {
+    c.ok(st.paragraphIndex === line.para && en.paragraphIndex === line.para, `고른 범위가 그 문단: ${JSON.stringify([st.paragraphIndex, en.paragraphIndex])} 기대 ${line.para}`);
+    c.ok(Math.min(st.charOffset, en.charOffset) === 0 && Math.max(st.charOffset, en.charOffset) === line.text.length, `줄 전체를 골라야 한다: ${st.charOffset}~${en.charOffset} / ${line.text.length}`);
+  }
+  if (s.rects.length) {
+    const ys = s.rects.map((r) => (r.top + r.bottom) / 2);
+    c.ok(ys.some((y) => Math.abs(y - line.y) <= Math.max(6, line.h)), `선택 상자가 그 줄 위에: 줄 y ${Math.round(line.y)}, 상자 ${ys.map(Math.round)}`);
+  }
+  await ed.page.keyboard.press('ArrowRight'); await settle(ed, 150);
+  c.done();
+}
+
+/** 9. 보이는 쪽 머리말 자리를 두 번 눌러 머리말에 들어가 타자 → 나오기 — 쪽·화면 그대로. */
+export async function headerDoubleClick({ ed }) {
+  const c = new Checks();
+  const vis = await visiblePageRegion(ed);
+  const page = await pageAtClient(ed, { x: (vis.region.left + vis.region.right) / 2, y: (vis.region.top + vis.region.bottom) / 2 });
+  // 머리말이 있어야 두 번 눌러 들어간다(한컴도 없는 머리말은 만들지 않는다) — 명령으로 만들고 나온다(준비 단계)
+  const st0 = await inPage(ed, (ih) => ih.container.scrollTop);
+  await inPage(ed, () => window.rhwpStudio.automation.execute('page:header-create'));
+  await settle(ed, 400);
+  await ed.page.keyboard.type('H0', { delay: 20 });
+  await press(ed, 'Shift', 'Escape'); await settle(ed, 300);
+  await inPage(ed, (ih, wasm, t) => { ih.container.scrollTop = t; ih.container.dispatchEvent(new Event('scroll')); }, st0);
+  await settle(ed, 400);
+  const info = await inPage(ed, (ih, wasm, p) => wasm.getPageInfo(p), page);
+  const hy = (info.marginTop ?? 40) + (info.marginHeader ?? 40) / 2;
+  let P = await pageToClient(ed, page, (info.marginLeft ?? 100) + 60, hy);
+  if (P.y < vis.band.top + 10 || P.y > vis.band.bottom - 10) {
+    // 머리말 자리가 화면 밖 — 그 쪽 머리 부분이 보이게(준비 단계)
+    await inPage(ed, (ih, wasm, p) => { const c2 = ih.container; c2.scrollTop = Math.max(0, ih.virtualScroll.getPageOffset(p) - 40); c2.dispatchEvent(new Event('scroll')); }, page);
+    await settle(ed, 500);
+    P = await pageToClient(ed, page, (info.marginLeft ?? 100) + 60, hy);
+  }
+  // 보던 쪽 본문에 캐럿을 둔다(사용자는 보던 자리에서 머리말로 들어간다)
+  {
+    const v2 = await visiblePageRegion(ed);
+    const ln = (await visibleTextLine(ed, v2)) ?? (await visibleTextLine(ed, v2, false));
+    if (ln) { await ed.page.mouse.click(Math.round(ln.x1 + 20), Math.round(ln.y)); await settle(ed, 250); }
+  }
+  const body0 = await caretInfo(ed);
+  // 머리말은 구역 첫 쪽에서 대표 편집한다(#4121) — 다른 쪽에서 들어가면 화면이 첫 쪽으로 가는 것은 설계다
+  const representative = await inPage(ed, (ih, wasm) => { try { return wasm.getHeaderFooterPreviewPage(0); } catch { return 0; } });
+  const enter = async () => { await ed.page.mouse.click(P.x, P.y, { count: 2 }); await settle(ed, 500); };
+  if (representative === page) await guardScroll(ed, c, '머리말 두 번 누르기', enter); else await enter();
+  let k = await caretInfo(ed);
+  if (!k.hf) {
+    const dbg = await inPage(ed, (ih, wasm, a) => {
+      const sc = ih.container.querySelector('#scroll-content'); const r = sc.getBoundingClientRect(); const z = ih.viewportManager.getZoom();
+      const pi = ih.virtualScroll.getPageAtPoint(a.x - r.left, a.y - r.top);
+      const px = (a.x - r.left - ih.virtualScroll.getPageLeftResolved(pi, sc.clientWidth)) / z; const py = (a.y - r.top - ih.virtualScroll.getPageOffset(pi)) / z;
+      return { pi, px, py, hit: wasm.hitTestHeaderFooter(pi, px, py), info: wasm.getPageInfo(pi), top: document.elementFromPoint(a.x, a.y)?.id || document.elementFromPoint(a.x, a.y)?.className };
+    }, P);
+    console.log('      [관찰] 머리말 두 번 누르기 자리', JSON.stringify({ pi: dbg.pi, hit: dbg.hit, top: dbg.top }));
+  }
+  c.ok(k.hf, '머리말 편집에 들어가야 한다');
+  c.ok(k.page === representative, `머리말 캐럿이 대표 쪽에: ${k.page} ≠ ${representative}`);
+  await guardScroll(ed, c, '머리말 타자', async () => { await ed.page.keyboard.type('HX', { delay: 30 }); await settle(ed, 300); });
+  const h = await inPage(ed, (ih, wasm) => { try { return JSON.parse(wasm.getHeaderFooter(0, true, 0)); } catch { return null; } });
+  c.ok(h?.text?.includes('HX'), `머리말 글: ${h?.text}`);
+  if (representative === page) {
+    await guardScroll(ed, c, '머리말 나오기', async () => { await press(ed, 'Shift', 'Escape'); await settle(ed, 300); });
+  } else {
+    await press(ed, 'Shift', 'Escape'); await settle(ed, 500);
+  }
+  k = await caretInfo(ed);
+  c.ok(!k.hf, '머리말에서 나와야 한다');
+  // 두 번 누르기의 첫 누름이 본문 캐럿을 그 쪽 첫 자리로 옮긴다 — 정확한 글자 자리 대신 보던 쪽인지만 본다
+  if (k.para !== body0.para) console.log(`      [관찰] 나온 자리 ${k.para}/${k.off} (들어가기 전 ${body0.para}/${body0.off})`);
+  c.ok(k.page === page, `나온 뒤 캐럿이 보던 쪽에: ${k.page} ≠ ${page}`);
+  const shown = await inPage(ed, (ih) => { const r = ih.cursor.getRect(); const z = ih.viewportManager.getZoom(); const y = ih.virtualScroll.getPageOffset(r.pageIndex) + r.y * z; return y >= ih.container.scrollTop && y <= ih.container.scrollTop + ih.container.clientHeight; });
+  c.ok(shown, '나온 뒤 캐럿이 화면에 보인다');
+  // 머리말 만들기·타자를 모두 되돌린다
+  for (let i = 0; i < 6; i++) {
+    const hh = await inPage(ed, (ih, wasm) => { try { return JSON.parse(wasm.getHeaderFooter(0, true, 0)); } catch { return null; } });
+    if (!hh?.exists) break;
+    await undo(ed);
+  }
+  if (await inPage(ed, (ih) => ih.cursor.isInHeaderFooter())) { await press(ed, 'Shift', 'Escape'); await settle(ed); }
+  const h2 = await inPage(ed, (ih, wasm) => { try { return JSON.parse(wasm.getHeaderFooter(0, true, 0)); } catch { return null; } });
+  c.ok(!h2?.exists, `되돌리면 머리말이 없어야 한다: ${JSON.stringify(h2)}`);
   c.done();
 }

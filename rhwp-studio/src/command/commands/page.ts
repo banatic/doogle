@@ -279,8 +279,8 @@ export const pageCommands: CommandDef[] = [
       const hfPage = cursor.rect?.pageIndex ?? 0;
       cursor.exitHeaderFooterMode();
       emitHeaderFooterModeChanged(services.eventBus, cursor);
-      // [doogle] 한컴처럼 들어가기 전 본문 자리로 — 그 자리가 다른 쪽일 때만 이 쪽 본문 첫 자리로(화면 튐 방지)
-      if (cursor.rect?.pageIndex === hfPage) {
+      // [doogle] 한컴처럼 들어가기 전 본문 자리로(대표 쪽 편집 뒤에도 보던 자리로 돌아간다)
+      if (cursor.hasRestoredBodyPosition()) {
         (ih as any).afterEdit?.();
         (ih as any).textarea?.focus();
         return;

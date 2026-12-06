@@ -4256,7 +4256,10 @@ ${err instanceof Error ? err.message : String(err)}`, durationMs: 5000 });
       }
       // [doogle] 개체를 고른 동안에는 캐럿이 숨어 있다 — 숨은 캐럿(개체의 기준 문단)을 따라 화면을 옮기면
       // 그림·도형을 넣거나 옮긴 직후 보던 자리가 저절로 스크롤됐다(3쪽 DPR2 200% 에서 30px 위로).
-      if (!skipScroll && !this.suppressCaretReveal && !this.cursor.isInPictureObjectSelection()) {
+      if (!skipScroll && !this.suppressCaretReveal && this.cursor.isInPictureObjectSelection()) {
+        // 대신 고른 개체가 화면 밖에 통째로 있을 때만 그 개체로 간다(F11 로 다음 개체 고르기 등)
+        this.revealSelectedObjectIfOffscreen();
+      } else if (!skipScroll && !this.suppressCaretReveal) {
         this.scrollCaretIntoView(caretRect);
       }
     }
@@ -4845,6 +4848,33 @@ ${err instanceof Error ? err.message : String(err)}`, durationMs: 5000 });
   */
 
   /** 캐럿이 화면 밖이면 스크롤을 조정한다 */
+  /** [doogle] 고른 개체가 화면과 전혀 겹치지 않으면 개체가 보이게 스크롤한다 — 일부라도 보이면 그대로 둔다. */
+  private revealSelectedObjectIfOffscreen(): void {
+    const ref = this.cursor.getSelectedPictureRef();
+    if (!ref) return;
+    const bbox = this.findPictureBbox(ref);
+    if (!bbox) return;
+    const zoom = this.viewportManager.getZoom();
+    const top = this.virtualScroll.getPageOffset(bbox.pageIndex) + bbox.y * zoom;
+    const left = this.virtualScroll.getPageLeftResolved(bbox.pageIndex, this.container.scrollWidth) + bbox.x * zoom;
+    const h = Math.max(1, bbox.h * zoom);
+    const w = Math.max(1, bbox.w * zoom);
+    const st = this.container.scrollTop;
+    const vh = this.container.clientHeight;
+    const sl = this.container.scrollLeft;
+    const vw = this.container.clientWidth;
+    const margin = 20;
+    const vOverlap = top + h > st && top < st + vh;
+    const hOverlap = left + w > sl && left < sl + vw;
+    if (vOverlap && hOverlap) return;
+    if (!vOverlap) {
+      this.container.scrollTop = h + 2 * margin <= vh
+        ? Math.max(0, top - Math.max(margin, (vh - h) / 2))
+        : Math.max(0, top - margin);
+    }
+    if (!hOverlap) this.container.scrollLeft = Math.max(0, left - margin);
+  }
+
   private scrollCaretIntoView(rect: import('@/core/types').CursorRect): void {
     const zoom = this.viewportManager.getZoom();
     const pageOffset = this.virtualScroll.getPageOffset(rect.pageIndex);

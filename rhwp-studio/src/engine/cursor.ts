@@ -2256,13 +2256,19 @@ export class CursorState {
   }
 
   /** 머리말/꼬리말 편집 모드에서 탈출한다. */
+  /** [doogle] 직전 exitHeaderFooterMode 가 들어가기 전 본문 자리를 되살렸는가. */
+  hasRestoredBodyPosition(): boolean { return this._restoredBodyPosition; }
+  private _restoredBodyPosition = false;
+
   exitHeaderFooterMode(): void {
     if (this._headerFooterMode === 'none') return;
 
     this._headerFooterMode = 'none';
+    this._restoredBodyPosition = false;
 
     // 본문 커서 위치 복원
     if (this._savedBodyPosition) {
+      this._restoredBodyPosition = this._savedBodyPosition.paragraphIndex < 0xFFFFFF00;
       // 머리말/꼬리말 마커 para_index(usize::MAX 계열)가 저장된 경우 → 문서 시작으로 초기화
       if (this._savedBodyPosition.paragraphIndex >= 0xFFFFFF00) {
         this._savedBodyPosition.paragraphIndex = 0;

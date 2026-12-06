@@ -203,6 +203,8 @@ export class CanvasView {
     this.scrollContent = container.querySelector('#scroll-content')!;
     this.viewportManager.attachTo(container);
 
+    // [doogle] 높이만 바뀐 리사이즈의 기준(편집 영역 위쪽)을 처음부터 잡아 둔다
+    this.lastViewportTop = this.container.getBoundingClientRect().top;
     this.unsubscribers.push(
       eventBus.on('viewport-scroll', () => {
         // [#6902] 사용자가 한 번이라도 스크롤했으면 보존할 읽던 자리가 생긴다 —
@@ -1891,8 +1893,17 @@ export class CanvasView {
   }
 
   /** 뷰포트 리사이즈 처리 */
+  /** [doogle] 직전 크기 바뀜 때 편집 영역(스크롤 컨테이너)의 화면 위쪽 — 높이만 바뀐 리사이즈의 기준 */
+  private lastViewportTop: number | null = null;
+
   private onViewportResize(): void {
     const nextViewport = this.viewportManager.getViewportSize();
+    // 아래 계산은 직전 위쪽(lastViewportTop)과 견준다 — 끝난 뒤 지금 위쪽으로 갱신한다
+    try { return this.onViewportResizeInner(nextViewport); }
+    finally { this.lastViewportTop = this.container.getBoundingClientRect().top; }
+  }
+
+  private onViewportResizeInner(nextViewport: ReturnType<ViewportManager['getViewportSize']>): void {
     const deferZoomResize = this.isZoomPreviewActive();
     if (deferZoomResize
       && nextViewport.width === this.layoutViewportSize.width
@@ -1947,7 +1958,17 @@ export class CanvasView {
         nextViewport,
       );
       this.viewportManager.setScrollLeft(this.clampScrollLeft(nextScroll.scrollLeft));
-      this.viewportManager.setScrollTop(nextScroll.scrollTop);
+      // [doogle] 폭은 그대로이고 높이만 바뀌었으면(리본·머리말 도구 막대가 나타나고 사라질 때) 가운데가 아니라
+      // 편집 영역 위쪽 가장자리를 기준으로 붙든다 — 화면의 글이 제자리에 남는다. 가운데 기준이면 높이 차의
+      // 절반(머리말 들어가기 28px, 개체 고르기 13~30px)만큼 글이 저절로 움직였다.
+      const heightOnly = previousViewport.width === nextViewport.width && previousViewport.height !== nextViewport.height;
+      const top = this.container.getBoundingClientRect().top;
+      if (heightOnly && !wasGrid && !isGrid) {
+        const dTop = this.lastViewportTop === null ? 0 : top - this.lastViewportTop;
+        this.viewportManager.setScrollTop(Math.max(0, scrollTop + dTop));
+      } else {
+        this.viewportManager.setScrollTop(nextScroll.scrollTop);
+      }
     } else {
       this.viewportManager.setScrollLeft(
         this.virtualScroll.getCenteredScrollLeft(nextViewport.width),

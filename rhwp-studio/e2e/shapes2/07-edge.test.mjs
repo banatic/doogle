@@ -197,4 +197,20 @@ export default [
       c.eq((await shapes(ed)).length, 0, `${f} 다시 열어도 본문에는 없다`);
     }
   })),
+  T('경계: 화면 밖 개체를 F11 로 고르면 화면이 그 개체로 간다(개체 선택 중 캐럿 스크롤을 끈 뒤)', async ({ ed }) => withChecks(async (c) => {
+    await newBlank(ed);
+    await manyLines(ed, 120);
+    await ed.page.keyboard.down('Control'); await ed.page.keyboard.press('Home'); await ed.page.keyboard.up('Control'); await sleep(300);
+    await pickShape(ed, 'rectangle');
+    await act(ed, 'draw', () => dragDrawPage(ed, 0, { x: 200, y: 300 }, { x: 300, y: 360 }), { c });
+    await ed.page.keyboard.press('Escape'); await sleep(200);
+    await ed.page.keyboard.down('Control'); await ed.page.keyboard.press('End'); await ed.page.keyboard.up('Control'); await sleep(600);
+    const st0 = await inPage(ed, () => document.getElementById('scroll-container').scrollTop);
+    await ed.page.keyboard.press('F11'); await sleep(600);
+    const st1 = await inPage(ed, () => document.getElementById('scroll-container').scrollTop);
+    const sel = await selected(ed);
+    console.log('      scroll', st0, '->', st1, 'sel', fmt(sel));
+    c.ok(sel?.ref?.type === 'shape', 'F11 로 도형이 골라진다');
+    c.ok(st1 < st0 - 500, `화면이 도형 쪽으로 가야 한다: ${st0} → ${st1}`);
+  }), { timeoutMs: 300_000 }),
 ];
