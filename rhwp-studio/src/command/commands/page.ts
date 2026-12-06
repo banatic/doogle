@@ -279,6 +279,12 @@ export const pageCommands: CommandDef[] = [
       const hfPage = cursor.rect?.pageIndex ?? 0;
       cursor.exitHeaderFooterMode();
       emitHeaderFooterModeChanged(services.eventBus, cursor);
+      // [doogle] 한컴처럼 들어가기 전 본문 자리로 — 그 자리가 다른 쪽일 때만 이 쪽 본문 첫 자리로(화면 튐 방지)
+      if (cursor.rect?.pageIndex === hfPage) {
+        (ih as any).afterEdit?.();
+        (ih as any).textarea?.focus();
+        return;
+      }
       // 해당 페이지의 본문 첫 문단 시작점으로 커서 이동
       try {
         const pageInfo = services.wasm.getPageInfo(hfPage);

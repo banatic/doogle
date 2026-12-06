@@ -2,7 +2,7 @@ import { isBodyControl } from './picture-hit-policy';
 /** input-handler table methods — extracted from InputHandler class */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-import { MoveTableCommand, MovePictureCommand, MoveShapeCommand } from './command';
+import { MoveTableCommand, MovePictureCommand, MoveShapeCommand, detachConnectorForMove } from './command';
 import { getObjectProperties, offsetDeltaForAlign, setObjectProperties } from './input-handler-picture';
 import type { CellBbox } from '@/core/types';
 import type { WasmBridge } from '@/core/wasm-bridge';
@@ -703,7 +703,8 @@ export function finishImagePlacement(this: any, e: MouseEvent): void {
     if (!inCell && !inTextBox) {
       try { this.cursor.moveTo({ sectionIndex: sec, paragraphIndex: paraIdx, charOffset }); } catch { /* 그대로 */ }
     }
-    this.executeOperation({ kind: 'snapshot', operationType: 'insertPicture', operation: (wasm: WasmBridge) => {
+    // [doogle] 누른 자리(보이는 자리)에 넣으므로 캐럿을 따라 화면을 옮기지 않는다 — 넣은 직후 30px 튀었다
+    this.executeOperation({ kind: 'snapshot', operationType: 'insertPicture', meta: { revealCaret: false }, operation: (wasm: WasmBridge) => {
       const result = wasm.insertPicture(
         sec, paraIdx, charOffset, cellPathJson, imgData.data,
         wHwp, hHwp, imgData.naturalWidth, imgData.naturalHeight,
@@ -850,6 +851,7 @@ function applyPictureNudge(this: any, deltaH: number, deltaV: number): void {
       const offV = offsetDeltaForAlign(props.vertAlign, deltaV);
       const newHorzOffset = props.horzOffset + offH;
       const newVertOffset = props.vertOffset + offV;
+      const detached = detachConnectorForMove(this.wasm, r);
       setObjectProperties.call(this, r, {
         horzOffset: newHorzOffset,
         vertOffset: newVertOffset,
@@ -857,7 +859,7 @@ function applyPictureNudge(this: any, deltaH: number, deltaV: number): void {
       // [doogle] OLE 는 코어에서 도형이다 — 그림 명령으로 기록하면 되돌릴 때 그림 속성 조회가 실패한다(끌기 경로와 같은 분류).
       const CmdClass = r.type === 'shape' || r.type === 'line' || r.type === 'group' || r.type === 'ole' ? MoveShapeCommand : MovePictureCommand;
       this.executeOperation({ kind: 'record', command:
-        new CmdClass(r.sec, r.ppi, r.ci, offH, offV, props.horzOffset, props.vertOffset, r.cellPath),
+        new CmdClass(r.sec, r.ppi, r.ci, offH, offV, props.horzOffset, props.vertOffset, r.cellPath, undefined, detached, r.headerFooter),
       });
     }
     // 연결선 자동 추적

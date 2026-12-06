@@ -1,7 +1,8 @@
 /** input-handler picture/shape methods — extracted from InputHandler class */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-import { MovePictureCommand, MoveShapeCommand, ResizeObjectCommand } from './command';
+import { MovePictureCommand, MoveShapeCommand, ResizeObjectCommand, detachConnectorForMove } from './command';
+import type { ConnectorSubjects } from './command';
 import type { ObjectResizeTarget } from './command';
 import { PictureResizeJournal } from './picture-resize-journal';
 import { computeArrowResize, MIN_SIZE_HWP, type ArrowKey } from './picture-resize';
@@ -11,6 +12,7 @@ import {
   isMasterPageDecoration,
   isNestedCellDescendantOfControl,
   isSupportedPictureControl,
+  isSupportedControlInMode,
   isLineControlHit,
   lineControlReference,
 } from './picture-hit-policy';
@@ -258,7 +260,7 @@ export function findPictureAtClick(this: any,
   pageIdx: number, pageX: number, pageY: number,
 ): PictureObjectRef | null {
   try {
-    const layout = { controls: this.wasm.getPageControlLayout(pageIdx).controls.filter(isSupportedPictureControl) };
+    const layout = { controls: this.wasm.getPageControlLayout(pageIdx).controls.filter((c: any) => isSupportedControlInMode(c, !!this.cursor?.isInHeaderFooter?.())) };
     // 연결선의 경로는 넓은 도형·그림 경계 상자 안에 놓이는 경우가 많다. 경계 상자보다
     // 먼저 실제 선 경로를 판정해야 #7333 8쪽처럼 화살표 클릭이 컨테이너 선택으로 바뀌지 않는다.
     const topLine = layout.controls
@@ -372,7 +374,7 @@ export function findPictureBbox(this: any,
   try {
     const pageCount = this.wasm.pageCount;
     for (const p of exactSelectedControlLayoutPages(pageCount, ref.pageIndex)) {
-      const layout = { controls: this.wasm.getPageControlLayout(p).controls.filter(isSupportedPictureControl) };
+      const layout = { controls: this.wasm.getPageControlLayout(p).controls.filter((c: any) => isSupportedControlInMode(c, !!this.cursor?.isInHeaderFooter?.())) };
       for (const ctrl of layout.controls) {
         if (matchesControlRef(ctrl, { ...ref, type: matchType } as PictureObjectRef, layoutType)) {
           // 표 셀 내 수식: cellIdx/cellParaIdx도 매칭
@@ -453,7 +455,7 @@ export function renderPictureObjectSelection(this: any): void {
     const zoom = this.viewportManager.getZoom();
     const pageCount = this.wasm.pageCount;
     for (const p of exactSelectedControlLayoutPages(pageCount, ref.pageIndex)) {
-      const layout = { controls: this.wasm.getPageControlLayout(p).controls.filter(isSupportedPictureControl) };
+      const layout = { controls: this.wasm.getPageControlLayout(p).controls.filter((c: any) => isSupportedControlInMode(c, !!this.cursor?.isInHeaderFooter?.())) };
       for (const ctrl of layout.controls) {
         if (matchesControlRef(ctrl, ref as PictureObjectRef, layoutType)) {
           // 표 셀 내 수식: cellIdx/cellParaIdx도 매칭
@@ -558,6 +560,9 @@ export function isShapeBorderClick(this: any,
 /** 개체 속성을 타입에 따라 조회한다. */
 export function getObjectProperties(this: any, ref: PictureObjectRef): any {
   if (ref.type === 'shape' || ref.type === 'line' || ref.type === 'group' || ref.type === 'ole') {
+    if (ref.headerFooter) {
+      return this.wasm.getHeaderFooterShapeProperties(ref.sec, ref.headerFooter.outerParaIdx, ref.headerFooter.outerControlIdx, ref.ppi, ref.ci);
+    }
     if (hasCellPath(ref)) {
       return this.wasm.getCellShapePropertiesByPath(ref.sec, ref.ppi, ref.cellPath, ref.ci);
     }
@@ -581,6 +586,10 @@ export function getObjectProperties(this: any, ref: PictureObjectRef): any {
 /** 개체 속성을 타입에 따라 변경한다. */
 export function setObjectProperties(this: any, ref: PictureObjectRef, props: Record<string, unknown>): void {
   if (ref.type === 'shape' || ref.type === 'line' || ref.type === 'group' || ref.type === 'ole') {
+    if (ref.headerFooter) {
+      this.wasm.setHeaderFooterShapeProperties(ref.sec, ref.headerFooter.outerParaIdx, ref.headerFooter.outerControlIdx, ref.ppi, ref.ci, props);
+      return;
+    }
     if (hasCellPath(ref)) {
       this.wasm.setCellShapePropertiesByPath(ref.sec, ref.ppi, ref.cellPath, ref.ci, props);
       return;
@@ -620,7 +629,9 @@ export function isObjectSizeProtected(this: any, ref: PictureObjectRef | null | 
 /** 개체를 타입에 따라 삭제한다. */
 export function deleteObjectControl(this: any, ref: PictureObjectRef): void {
   if (ref.type === 'shape' || ref.type === 'group' || ref.type === 'line' || ref.type === 'ole') {
-    if (hasCellPath(ref)) {
+    if (ref.headerFooter) {
+      this.wasm.deleteHeaderFooterShapeControl(ref.sec, ref.headerFooter.outerParaIdx, ref.headerFooter.outerControlIdx, ref.ppi, ref.ci);
+    } else if (hasCellPath(ref)) {
       this.wasm.deleteCellShapeControlByPath(ref.sec, ref.ppi, ref.cellPath, ref.ci);
     } else {
       this.wasm.deleteShapeControl(ref.sec, ref.ppi, ref.ci);
@@ -698,7 +709,7 @@ function applyArrowResize(this: any, keys: ArrowKey[]): void {
           ppi: r.ppi,
           ci: r.ci,
           type: r.type,
-          cellPath: r.cellPath,
+          cellPath: r.cellPath, headerFooter: r.headerFooter,
           before: resized.before,
           after: resized.after,
         },
@@ -986,7 +997,7 @@ export function finishPictureResizeDrag(this: any, e: MouseEvent): void {
         const changed = Object.keys(updated).some(key => updated[key] !== before[key]);
         if (!changed) continue;
         setObjectProperties.call(this, r, updated);
-        historyTargets.push({ sec: r.sec, ppi: r.ppi, ci: r.ci, type: r.type, cellPath: r.cellPath, before, after: updated });
+        historyTargets.push({ sec: r.sec, ppi: r.ppi, ci: r.ci, type: r.type, cellPath: r.cellPath, headerFooter: r.headerFooter, before, after: updated });
       }
       if (historyTargets.length > 0) {
         this.executeOperation({ kind: 'record', command: state.resizeTransformJournal.command(historyTargets) });
@@ -1046,7 +1057,7 @@ export function finishPictureResizeDrag(this: any, e: MouseEvent): void {
       setObjectProperties.call(this, state.ref, updated);
       this.executeOperation({
         kind: 'record',
-        command: state.resizeTransformJournal.command([{ sec: state.ref.sec, ppi: state.ref.ppi, ci: state.ref.ci, type: state.ref.type, cellPath: state.ref.cellPath, before, after: updated }]),
+        command: state.resizeTransformJournal.command([{ sec: state.ref.sec, ppi: state.ref.ppi, ci: state.ref.ci, type: state.ref.type, cellPath: state.ref.cellPath, headerFooter: state.ref.headerFooter, before, after: updated }]),
       });
       state.resizeTransformJournal = null;
       this.eventBus.emit('document-changed');
@@ -1258,8 +1269,11 @@ export function finishPictureMoveDrag(this: any): void {
     } else if (totalDeltaH !== 0 || totalDeltaV !== 0) {
       const targets = multiRefs || [{ ...this.pictureMoveState.ref, origHorzOffset: this.pictureMoveState.origHorzOffset, origVertOffset: this.pictureMoveState.origVertOffset }];
       // [doogle] 끄는 동안은 예비 테두리만 옮겼다 — 놓을 때 한 번 적용한다(정렬에 맞춘 오프셋 부호).
+      const detached = new Map<any, ConnectorSubjects>();
       try {
         for (const r of targets) {
+          const sub = detachConnectorForMove(this.wasm, r);
+          if (sub) detached.set(r, sub);
           const p = getObjectProperties.call(this, r);
           setObjectProperties.call(this, r, {
             horzOffset: r.origHorzOffset + offsetDeltaForAlign(p.horzAlign, totalDeltaH),
@@ -1289,6 +1303,9 @@ export function finishPictureMoveDrag(this: any): void {
             dH, dV,
             r.origHorzOffset, r.origVertOffset,
             r.cellPath,
+            undefined,
+            detached.get(r),
+            r.headerFooter,
           ),
           meta: { domain: 'object', refresh: 'none', dirtyScope: 'object' },
         });

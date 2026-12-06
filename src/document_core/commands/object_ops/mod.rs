@@ -14,6 +14,8 @@ mod note;
 mod picture;
 mod picture_inline_migration;
 mod shape;
+/// [doogle] 머리말/꼬리말 안 도형.
+mod shape_header_footer;
 mod table;
 mod table_creation;
 

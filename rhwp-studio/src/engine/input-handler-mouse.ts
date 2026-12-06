@@ -8,6 +8,7 @@ import { chartTargetFromSelection, matchChartRef } from '@/core/chart-data-targe
 import * as _connector from './input-handler-connector';
 import { MoveLineEndpointCommand, SetZOrderCommand } from './command';
 import { computeLineEndpointRecord } from './object-drag-record';
+import { findNearestConnectionPoint } from './input-handler-connector';
 import { emitHeaderFooterModeChanged } from './header-footer-mode';
 import { cacheTableCellBboxes, ensureTableCellBboxCache } from './table-bbox-cache';
 import { shouldStartPersistentTableResize } from './table-resize-updates';
@@ -605,8 +606,17 @@ export function onClick(this: any, e: MouseEvent): void {
                 // Undo 기록의 before 로 쓴다. (x1,y1)=시작점, (x2,y2)=끝점 — 드래그 중
                 // 좌표 계산(PX2HWP=75)과 동일. cellPath 는 담지 않는다(잔여: 셀 내 직선 미대응).
                 const PX2HWP_LINE = 75;
+                // [doogle] 연결선이면 지금 연결 대상을 잡아 둔다 — 놓을 때 끝을 떼거나 다른 연결점에 붙이고, 되돌리기가 되살린다.
+                let subjects: [number, number, number, number] | null = null;
+                try {
+                  const sp = this.wasm.getShapeProperties(ref.sec, ref.ppi, ref.ci) as any;
+                  if (sp && typeof sp.startSubjectID === 'number') {
+                    subjects = [sp.startSubjectID, sp.startSubjectIndex ?? 0, sp.endSubjectID ?? 0, sp.endSubjectIndex ?? 0];
+                  }
+                } catch { /* 직선 — 연결 대상 없음 */ }
                 this.lineEndpointState = {
                   ref: { sec: ref.sec, ppi: ref.ppi, ci: ref.ci, type: ref.type },
+                  subjects,
                   endpoint: dir === 'sw' ? 'start' : 'end',
                   pageIndex: picBbox.pageIndex,
                   pageLeft: pl, pageOffset: po, zoom,
@@ -863,6 +873,15 @@ export function onClick(this: any, e: MouseEvent): void {
 
   // 머리말/꼬리말 편집 모드에서 본문 영역 클릭 → 편집 모드 탈출
   if (this.cursor.isInHeaderFooter()) {
+    // [doogle] 편집 중인 머리말/꼬리말의 개체는 머리말 영역 밖(쪽 위 여백 등)에 놓여도 눌러 고른다(한컴).
+    // 예전에는 영역 판정이 먼저라 그 자리를 누르면 머리말 편집이 끝나고 본문으로 빠졌다.
+    {
+      const own = currentHeaderFooterObjectAt.call(this, pageIdx, pageX, pageY);
+      if (own) {
+        selectHeaderFooterObject.call(this, own);
+        return;
+      }
+    }
     try {
       const hfHit = this.wasm.hitTestHeaderFooter(pageIdx, pageX, pageY);
       if (!hfHit.hit) {
@@ -895,9 +914,11 @@ export function onClick(this: any, e: MouseEvent): void {
 
         // [Task #825] 머리말/꼬리말 편집 모드 — 그림 hit-test 우선, miss 시 텍스트 hit.
         // 머리말 그림은 ImageNode 에 header_footer_ref 동반되어 picHit 정상 반환.
-        const picHit = isPreviewSurface
-          ? null
-          : this.findPictureAtClick(pageIdx, pageX, pageY);
+        // [doogle] 편집 중인 쪽(대표 미리보기 면)에서도 **지금 편집 중인 머리말/꼬리말의** 개체는 고를 수 있어야 한다 —
+        // 예전에는 이 면에서 맞히기를 통째로 건너뛰어, 머리말에 넣은 도형·그림을 눌러 고르거나 옮길 수 없었다.
+        // 다른 머리말(쪽마다 다른 적용 대상)의 개체가 섞이지 않게 외부 컨트롤 주소가 같을 때만 받는다.
+        let picHit = this.findPictureAtClick(pageIdx, pageX, pageY);
+        if (picHit && isPreviewSurface && !isCurrentHeaderFooterObject.call(this, picHit)) picHit = null;
         if (picHit && (picHit.type === 'image' || picHit.type === 'shape' || picHit.type === 'line' || picHit.type === 'ole')) {
           // 머리말 안 그림 객체 선택 → context menu 에 "개체 속성" 표시 가능
           this.cursor.clearSelection();
@@ -2228,9 +2249,33 @@ export function finishLineEndpointDrag(this: any): void {
   const st = this.lineEndpointState;
   // [doogle] 끄는 동안은 예비 선만 그렸다 — 여기서 한 번 문서에 적용하고 아래에서 그대로 기록한다.
   st?.preview?.remove();
+  let subjectsAfter: [number, number, number, number] | null = null;
   if (st && st.orig && st.pending) {
     try {
       const p = st.pending;
+      if (st.subjects) {
+        // [doogle] 연결선 끝: 놓은 자리 가까이에 다른 도형의 연결점이 있으면 그 점에 붙이고, 없으면 떼어 낸다(한컴).
+        // 예전에는 연결 대상을 그대로 둔 채 좌표만 바꿔, 엔진의 연결선 갱신이 끝을 원래 도형으로 되돌렸다.
+        const PX = 75;
+        const isStart = st.endpoint === 'start';
+        const dx = (isStart ? p.sx : p.ex) / PX;
+        const dy = (isStart ? p.sy : p.ey) / PX;
+        const cp = findNearestConnectionPoint.call(this, st.pageIndex, dx, dy, 15);
+        // 떼어 낼 때도 연결점 번호는 둔다 — 꺾인·곡선 연결선의 꺾임 방향이 그 번호로 정해진다.
+        let sid = 0, sidx = isStart ? st.subjects[1] : st.subjects[3];
+        if (cp) {
+          try {
+            const props = this.wasm.getShapeProperties(cp.sec, cp.ppi, cp.ci) as any;
+            sid = props?.scInstId ?? props?.instanceId ?? 0;
+          } catch { /* 그림 등 — 아래에서 자리만 맞춘다 */ }
+          sidx = cp.index;
+          const gx = Math.round(cp.x * PX), gy = Math.round(cp.y * PX);
+          if (isStart) { p.sx = gx; p.sy = gy; } else { p.ex = gx; p.ey = gy; }
+        }
+        subjectsAfter = [...st.subjects] as [number, number, number, number];
+        if (isStart) { subjectsAfter[0] = sid; subjectsAfter[1] = sidx; } else { subjectsAfter[2] = sid; subjectsAfter[3] = sidx; }
+        this.wasm.setConnectorSubjects(st.ref.sec, st.ref.ppi, st.ref.ci, ...subjectsAfter);
+      }
       this.wasm.moveLineEndpoint(st.ref.sec, st.ref.ppi, st.ref.ci, p.sx, p.sy, p.ex, p.ey);
       this.eventBus.emit('document-changed');
       this.renderPictureObjectSelection();
@@ -2238,7 +2283,7 @@ export function finishLineEndpointDrag(this: any): void {
       console.warn('[InputHandler] 직선 끝점 이동 실패:', err);
     }
   }
-  if (st && st.orig) {
+  if (st && st.orig && st.pending) {
     try {
       const PX2HWP = 75;
       const bbox = this.findPictureBbox(st.ref);
@@ -2249,12 +2294,18 @@ export function finishLineEndpointDrag(this: any): void {
           ex: Math.round((bbox.x2 ?? 0) * PX2HWP),
           ey: Math.round((bbox.y2 ?? 0) * PX2HWP),
         };
-        const record = computeLineEndpointRecord(st.orig, after);
-        if (record) {
+        // [doogle] 반올림 차이(1px 미만)만 있고 연결 대상도 그대로면 바뀐 것 없는 끌기 — 되돌리기에 남기지 않는다.
+        const o = st.orig;
+        const moved = Math.max(Math.abs(after.sx - o.sx), Math.abs(after.sy - o.sy),
+          Math.abs(after.ex - o.ex), Math.abs(after.ey - o.ey)) >= PX2HWP;
+        const relinked = !!(st.subjects && subjectsAfter && subjectsAfter.some((v: number, i: number) => v !== st.subjects[i]));
+        const record = (moved || relinked) ? computeLineEndpointRecord(st.orig, after) : null;
+        if (record || relinked) {
           this.executeOperation({
             kind: 'record',
             command: new MoveLineEndpointCommand(
-              st.ref.sec, st.ref.ppi, st.ref.ci, record.before, record.after,
+              st.ref.sec, st.ref.ppi, st.ref.ci, record?.before ?? { ...o }, record?.after ?? after,
+              undefined, relinked ? st.subjects : undefined, relinked ? subjectsAfter ?? undefined : undefined,
             ),
           });
         }
@@ -2311,4 +2362,48 @@ function getRotatedCursor(dir: string, angleDeg: number): string {
     ne: 'nesw-resize', sw: 'nesw-resize',
   };
   return cursorMap[rotatedDir] ?? '';
+}
+
+
+/** [doogle] 맞힌 개체가 지금 편집 중인 머리말/꼬리말(구역·적용 대상)의 개체인가. */
+function isCurrentHeaderFooterObject(this: any, hit: any): boolean {
+  const hf = hit?.headerFooter;
+  if (!hf) return false;
+  try {
+    const cur = JSON.parse(this.wasm.getHeaderFooter(
+      this.cursor.hfSectionIdx, this.cursor.headerFooterMode === 'header', this.cursor.hfApplyTo));
+    return !!cur?.exists && hf.kind === this.cursor.headerFooterMode
+      && hf.outerParaIdx === cur.paraIndex && hf.outerControlIdx === cur.controlIndex;
+  } catch { return false; }
+}
+
+/** [doogle] 이 자리에 편집 중인 머리말/꼬리말의 개체가 있으면 돌려준다(없으면 null). */
+function currentHeaderFooterObjectAt(this: any, pageIdx: number, pageX: number, pageY: number): any {
+  try {
+    const hit = this.findPictureAtClick(pageIdx, pageX, pageY);
+    if (!hit || !['image', 'shape', 'line', 'ole', 'group'].includes(hit.type)) return null;
+    return isCurrentHeaderFooterObject.call(this, hit) ? hit : null;
+  } catch { return null; }
+}
+
+/** [doogle] 머리말/꼬리말 안 개체를 고른다 — 머리말 편집 모드는 그대로 둔다. */
+function selectHeaderFooterObject(this: any, picHit: any): void {
+  this.cursor.clearSelection();
+  this.exitPictureObjectSelectionIfNeeded();
+  this.cursor.enterPictureObjectSelectionDirect(
+    picHit.sec, picHit.ppi, picHit.ci, picHit.type,
+    picHit.cellIdx, picHit.cellParaIdx,
+    picHit.headerFooter,
+    picHit.outerTableControlIdx,
+    picHit.cellPath,
+    undefined,
+    picHit.missing,
+    picHit.pageIndex,
+  );
+  this.active = true;
+  this.caret.hide();
+  this.selectionRenderer.clear();
+  this.renderPictureObjectSelection();
+  this.eventBus.emit('picture-object-selection-changed', true);
+  this.textarea.focus();
 }

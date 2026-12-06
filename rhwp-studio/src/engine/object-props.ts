@@ -41,6 +41,10 @@ export type ObjectPropsRef = {
 export function getObjectProps(wasm: WasmBridge, ref: ObjectPropsRef): Record<string, unknown> {
   // [doogle] 직선·연결선·묶음도 엔진에서는 도형(Control::Shape) — 그림 API 로 보내면 "그림이 아닙니다"로 실패했다
   if (ref.type === 'shape' || ref.type === 'line' || ref.type === 'group') {
+    // [doogle] 머리말/꼬리말 안 도형 — 같은 번호의 본문 개체를 읽지 않게 머리말 API 로.
+    if (ref.headerFooter) {
+      return wasm.getHeaderFooterShapeProperties(ref.sec, ref.headerFooter.outerParaIdx, ref.headerFooter.outerControlIdx, ref.ppi, ref.ci) as unknown as Record<string, unknown>;
+    }
     if (ref.cellPath && ref.cellPath.length > 0) {
       return wasm.getCellShapePropertiesByPath(ref.sec, ref.ppi, ref.cellPath, ref.ci) as unknown as Record<string, unknown>;
     }
@@ -76,6 +80,9 @@ export function setObjectProps(
 ): unknown {
   // [doogle] 직선·연결선·묶음도 엔진에서는 도형(Control::Shape) — 그림 API 로 보내면 "그림이 아닙니다"로 실패했다
   if (ref.type === 'shape' || ref.type === 'line' || ref.type === 'group') {
+    if (ref.headerFooter) {
+      return wasm.setHeaderFooterShapeProperties(ref.sec, ref.headerFooter.outerParaIdx, ref.headerFooter.outerControlIdx, ref.ppi, ref.ci, props);
+    }
     if (ref.cellPath && ref.cellPath.length > 0) {
       return wasm.setCellShapePropertiesByPath(ref.sec, ref.ppi, ref.cellPath, ref.ci, props);
     }

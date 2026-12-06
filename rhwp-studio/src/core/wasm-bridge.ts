@@ -2905,6 +2905,27 @@ export class WasmBridge {
     ));
   }
 
+  /** [doogle] 머리말/꼬리말 편집 중 그린 도형을 그 문단에 넣는다. params 는 createShapeControl 과 같고 isHeader·applyTo·hfParaIdx 를 더한다. */
+  createShapeInHeaderFooter(params: Record<string, unknown>): { ok: boolean; outerParaIdx: number; outerControlIdx: number; paraIdx: number; controlIdx: number } {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse((this.doc as any).createShapeInHeaderFooter(JSON.stringify(params)));
+  }
+
+  getHeaderFooterShapeProperties(sec: number, outerPara: number, outerCtrl: number, para: number, ci: number): import('./types').ShapeProperties {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    return JSON.parse((this.doc as any).getHeaderFooterShapeProperties(sec, outerPara, outerCtrl, para, ci));
+  }
+
+  setHeaderFooterShapeProperties(sec: number, outerPara: number, outerCtrl: number, para: number, ci: number, props: Record<string, unknown>): void {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    (this.doc as any).setHeaderFooterShapeProperties(sec, outerPara, outerCtrl, para, ci, JSON.stringify(props));
+  }
+
+  deleteHeaderFooterShapeControl(sec: number, outerPara: number, outerCtrl: number, para: number, ci: number): void {
+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+    (this.doc as any).deleteHeaderFooterShapeControl(sec, outerPara, outerCtrl, para, ci);
+  }
+
   createShapeControl(params: Record<string, unknown>): { ok: boolean; paraIdx: number; controlIdx: number } {
     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
     return JSON.parse(this.doc.createShapeControl(JSON.stringify(params)));
@@ -3095,6 +3116,12 @@ export class WasmBridge {
   updateConnectorsInSection(sec: number): void {
     if (!this.doc) return;
     (this.doc as any).updateConnectorsInSection(sec);
+  }
+
+  /** [doogle] 연결선의 연결 대상(SubjectID·연결점 0~3). 0 = 이어지지 않음. */
+  setConnectorSubjects(sec: number, para: number, ci: number, ssid: number, ssidx: number, esid: number, esidx: number): void {
+    if (!this.doc) return;
+    (this.doc as any).setConnectorSubjects(sec, para, ci, ssid, ssidx, esid, esidx);
   }
 
   ungroupShape(sec: number, para: number, ci: number): { ok: boolean } {

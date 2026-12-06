@@ -342,11 +342,18 @@ export class TableObjectRenderer {
       ['sw', sx, sy],
       ['ne', ex, ey],
     ];
-    // 연결선 중간점 핸들
+    // 연결선 중간점 — [doogle] 보이기만 하는 표시다. 예전에는 's'(아래 크기) 손잡이로 등록돼, 끌면 선 끝은 그대로인데
+    // 배치 상자 높이만 늘어 어긋난 연결선이 생기고 되돌리기 사슬도 꼬였다(엔진에 꺾임 자리를 옮기는 API 가 없다).
+    // 손잡이 목록에 넣지 않으니 그 자리를 끌면 연결선 전체가 옮겨진다.
     if (midPoint) {
       const mx = pageLeft + midPoint.x * zoom;
       const my = pageOffset + midPoint.y * zoom;
-      handlePoints.push(['s', mx, my]); // 's'를 중간점 핸들로 사용
+      const mk = document.createElement('div');
+      mk.style.cssText =
+        `position:absolute;left:${mx - half}px;top:${my - half}px;width:${hs}px;height:${hs}px;` +
+        `background:#fff;border:1px solid #000;border-radius:50%;box-sizing:border-box;pointer-events:none;`;
+      this.layer.appendChild(mk);
+      this.extraEls.push(mk);
     }
     for (const [dir, cx, cy] of handlePoints) {
       const el = document.createElement('div');

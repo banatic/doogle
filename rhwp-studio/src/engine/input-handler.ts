@@ -335,6 +335,9 @@ function highlightPenCursor(color: string): string {
 }
 
 /** 클릭 커서 배치 + 키보드 입력을 처리한다 */
+/** [doogle] 되돌리기/다시 하기 뒤 캐럿으로 스크롤하지 않는 개체 편집 명령 */
+const OBJECT_VIEW_KEEPING_COMMANDS = new Set(['movePicture', 'moveShape', 'resizeObject', 'moveLineEndpoint', 'setObjectProps']);
+
 export class InputHandler {
   private cursor: CursorState;
   private formActionOnly = false;
@@ -535,6 +538,8 @@ export class InputHandler {
   private isLineEndpointDragging = false;
   private lineEndpointState: {
     ref: { sec: number; ppi: number; ci: number; type: string };
+    /** [doogle] 연결선의 끌기 전 연결 대상 [시작 ID, 시작 점, 끝 ID, 끝 점]. 직선은 null. */
+    subjects?: [number, number, number, number] | null;
     endpoint: 'start' | 'end';
     pageIndex: number;
     pageLeft: number;
@@ -1342,10 +1347,15 @@ export class InputHandler {
    */
   private createShapeRecorded(params: Record<string, unknown>): { ok: boolean; paraIdx: number; controlIdx: number } {
     let result: { ok: boolean; paraIdx: number; controlIdx: number } = { ok: false, paraIdx: -1, controlIdx: -1 };
-    // 머리말·꼬리말·각주 편집 중에는 캐럿 문단 번호가 그 영역의 문단이라 같은 번호의 **본문** 문단에 도형이
+    // [doogle] 머리말·꼬리말 편집 중이면 한컴처럼 그 머리말·꼬리말 문단에 넣는다(모든 쪽에 되풀이).
+    if (this.cursor.isInHeaderFooter()) {
+      this.createShapeInHeaderFooterRecorded(params);
+      return result; // 머리말 편집을 이어 간다 — 본문 개체 선택으로 넘어가지 않는다
+    }
+    // 각주·미주 편집 중에는 캐럿 문단 번호가 그 영역의 문단이라 같은 번호의 **본문** 문단에 도형이
     // 들어갔다. 그 영역에 도형을 넣는 엔진 경로가 없으니 막고 알린다.
     if (this.isInSeparateCaretSpace()) {
-      showToast({ message: '머리말·꼬리말·각주 안에는 아직 도형·글상자를 넣을 수 없습니다.', durationMs: 2500 });
+      showToast({ message: '각주·미주 안에는 아직 도형·글상자를 넣을 수 없습니다.', durationMs: 2500 });
       return result;
     }
     // [doogle] 그린 자리에서 문단을 이미 골랐으면(shapeAnchorAt) 그대로 쓴다.
@@ -1367,6 +1377,8 @@ export class InputHandler {
     this.executeOperation({
       kind: 'snapshot',
       operationType: 'createShape',
+      // [doogle] 끈 자리(보이는 자리)에 만든다 — 캐럿(붙인 문단)을 따라 화면을 옮기면 그린 도형이 밀려났다
+      meta: { revealCaret: false },
       operation: (wasm: WasmBridge) => {
         result = wasm.createShapeControl(anchor);
         if (!result.ok) throw new Error('도형 만들기 실패');
@@ -1377,6 +1389,39 @@ export class InputHandler {
       },
     });
     return result;
+  }
+
+  /** [doogle] 머리말/꼬리말 편집 중 그린 도형을 그 문단(캐럿 자리)에 넣는다 — 그림 넣기(머리말)와 같은 스냅샷 기록. */
+  private createShapeInHeaderFooterRecorded(params: Record<string, unknown>): void {
+    delete params.anchorResolved;
+    const isHeader = this.cursor.headerFooterMode === 'header';
+    const context = {
+      mode: 'headerFooter' as const,
+      sectionIdx: this.cursor.hfSectionIdx,
+      isHeader,
+      applyTo: this.cursor.hfApplyTo,
+      paraIdx: this.cursor.hfParaIdx,
+      charOffset: this.cursor.hfCharOffset,
+      previewPage: this.cursor.hfPreviewPage,
+    };
+    try {
+      this.executeOperation({
+        kind: 'snapshot', operationType: 'createShapeInHeaderFooter', editContext: context, editContextAfter: context,
+        operation: (wasm: WasmBridge) => {
+          const r = wasm.createShapeInHeaderFooter({
+            ...params,
+            sectionIdx: context.sectionIdx, isHeader, applyTo: context.applyTo,
+            hfParaIdx: context.paraIdx, charOffset: context.charOffset,
+          });
+          if (!r.ok) throw new Error('머리말/꼬리말 도형 만들기 실패');
+          return this.cursor.getPosition();
+        },
+      });
+    } catch (err) {
+      console.warn('[InputHandler] 머리말/꼬리말 도형 삽입 실패:', err);
+      showToast({ message: `도형을 넣지 못했습니다.
+${err instanceof Error ? err.message : String(err)}`, durationMs: 5000 });
+    }
   }
 
   /** [doogle] 새로 만든 글상자 안 첫 자리로 캐럿을 옮긴다(글상자 안 누르기와 같은 길). 못 찾으면 false. */
@@ -3287,9 +3332,20 @@ export class InputHandler {
         // anchor 만 더해 범위가 완성된다. redo 쪽에는 두지 않는다(한컴도 redo 는 해제).
         this.restoreSelectionAfterUndo(this.history.peekRedoTop());
         this.caretLayoutReveal.requestFor(this.history.peekRedoTop()?.type ?? '');
-        this.afterEdit();
+        this.afterEditKeepingViewForObjectEdit(this.history.peekRedoTop()?.type);
       }
     });
+  }
+
+  /**
+   * [doogle] 개체 옮기기·크기·속성·연결선 끝 되돌리기/다시 하기는 화면에 보이는 개체를 바꾼다 — 캐럿(개체의 기준
+   * 문단)을 따라 스크롤하면 되돌린 개체가 보던 자리에서 밀려났다(3쪽 DPR2 200% 에서 30px).
+   */
+  private afterEditKeepingViewForObjectEdit(type: string | undefined, flushDeferredPagination = true): void {
+    if (!type || !OBJECT_VIEW_KEEPING_COMMANDS.has(type)) { this.afterEdit(flushDeferredPagination); return; }
+    this.caretLayoutReveal.clear();
+    this.suppressCaretReveal = true;
+    try { this.afterEdit(flushDeferredPagination); } finally { this.suppressCaretReveal = false; }
   }
 
   /** Redo 처리 */
@@ -3311,7 +3367,7 @@ export class InputHandler {
         // 해제된 상태로 남는다.
         this.restoreSelectionAfterRedo(this.history.peekUndoTop());
         this.caretLayoutReveal.requestFor(this.history.peekUndoTop()?.type ?? '');
-        this.afterEdit(!boundaryHandled);
+        this.afterEditKeepingViewForObjectEdit(this.history.peekUndoTop()?.type, !boundaryHandled);
       }
     });
   }
@@ -3674,6 +3730,20 @@ export class InputHandler {
         }
         case 'record': {
           const pos = this.cursor.getPosition();
+          // [doogle] 머리말·꼬리말 편집 중에 기록한 개체 이동·크기·회전은 되돌린 뒤에도 그 편집으로 돌아와야 한다 —
+          // 편집 문맥이 없으면 본문 명령으로 보아 머리말 편집을 빠져나왔고, 이어서 누른 머리말 개체가 골라지지 않았다.
+          if (this.cursor.isInHeaderFooter() && !desc.command.editContext) {
+            const ctx: EditContext = {
+              mode: 'headerFooter',
+              sectionIdx: this.cursor.hfSectionIdx,
+              isHeader: this.cursor.headerFooterMode === 'header',
+              applyTo: this.cursor.hfApplyTo,
+              paraIdx: this.cursor.hfParaIdx,
+              charOffset: this.cursor.hfCharOffset,
+              previewPage: this.cursor.hfPreviewPage,
+            };
+            desc.command.editContext = () => ctx;
+          }
           this.history.recordWithoutExecute(desc.command, this.wasm);
           this.refreshAfterOperation(desc.meta?.refresh, 'none', desc.command.type, pos, pos);
           break;
@@ -4184,7 +4254,9 @@ export class InputHandler {
         this.caret.hideComposition();
         this.caret.update(caretRect, zoom);
       }
-      if (!skipScroll && !this.suppressCaretReveal) {
+      // [doogle] 개체를 고른 동안에는 캐럿이 숨어 있다 — 숨은 캐럿(개체의 기준 문단)을 따라 화면을 옮기면
+      // 그림·도형을 넣거나 옮긴 직후 보던 자리가 저절로 스크롤됐다(3쪽 DPR2 200% 에서 30px 위로).
+      if (!skipScroll && !this.suppressCaretReveal && !this.cursor.isInPictureObjectSelection()) {
         this.scrollCaretIntoView(caretRect);
       }
     }
@@ -5308,6 +5380,11 @@ export class InputHandler {
   /** 캐럿이 머리말·꼬리말·각주의 별도 좌표계에 있는가. 본문·표 칸 좌표로 읽으면 안 되는 상태다. */
   isInSeparateCaretSpace(): boolean {
     return this.cursor.isInHeaderFooter() || this.cursor.isInFootnote();
+  }
+
+  /** [doogle] 머리말·꼬리말 편집 중인가(각주 제외) — 도형 넣기는 이 경우 그 문단에 넣는다. */
+  isInHeaderFooterEditing(): boolean {
+    return this.cursor.isInHeaderFooter();
   }
 
   /** 별도 좌표계·개체 선택을 본문 링크 편집으로 오인하지 않도록 명시적으로 차단한다. */

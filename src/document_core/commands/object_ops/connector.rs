@@ -290,15 +290,32 @@ impl DocumentCore {
                 let start_pts = conn_points.get(&conn.start_subject_id);
                 let end_pts = conn_points.get(&conn.end_subject_id);
 
-                // 연결된 도형을 찾지 못하면 건너뜀 (연결 끊어진 상태)
-                if start_pts.is_none() || end_pts.is_none() {
+                // 양 끝 모두 연결된 도형이 없으면 건너뜀 (자유 연결선)
+                if start_pts.is_none() && end_pts.is_none() {
                     continue;
                 }
 
+                // [doogle] 한쪽만 붙은 연결선은 붙은 끝만 따라가고, 떨어진 끝은 지금 자리에 둔다.
+                // 예전에는 한쪽이라도 못 찾으면 통째로 건너뛰어, 한쪽 끝을 떼어 낸 연결선이 다른 쪽 도형을 따라가지 않았다.
+                let ox = line.common.horizontal_offset as i32;
+                let oy = line.common.vertical_offset as i32;
                 let si = conn.start_subject_index as usize;
                 let ei = conn.end_subject_index as usize;
-                let (gsx, gsy) = start_pts.unwrap()[si.min(3)];
-                let (gex, gey) = end_pts.unwrap()[ei.min(3)];
+                let (gsx, gsy) = match start_pts {
+                    Some(p) => p[si.min(3)],
+                    None => (ox + line.start.x, oy + line.start.y),
+                };
+                let (gex, gey) = match end_pts {
+                    Some(p) => p[ei.min(3)],
+                    None => (ox + line.end.x, oy + line.end.y),
+                };
+                if gsx == ox + line.start.x
+                    && gsy == oy + line.start.y
+                    && gex == ox + line.end.x
+                    && gey == oy + line.end.y
+                {
+                    continue;
+                }
 
                 // 커넥터 bbox 재계산
                 let min_x = gsx.min(gex);
@@ -474,5 +491,50 @@ mod connector_passthrough_invalidation_tests {
             core.document.sections[0].raw_stream.is_some(),
             "[#2698] IR 을 바꾸지 않은 호출은 패스스루를 유지해야 한다"
         );
+    }
+
+    /// [doogle] 한쪽 끝만 붙은 연결선 — 붙은 끝은 도형을 따라가고 떨어진 끝은 제자리.
+    /// 예전에는 한쪽이라도 연결 대상을 못 찾으면 통째로 건너뛰어 붙은 끝도 따라가지 않았다.
+    #[test]
+    fn half_attached_connector_follows_only_attached_end() {
+        use crate::model::shape::RectangleShape;
+        use crate::model::Point;
+        let (mut core, ctrl_idx) = core_with_connector_of(LinkLineType::StraightNoArrow);
+        let mut rect = ShapeObject::Rectangle(RectangleShape::default());
+        {
+            let c = rect.common_mut();
+            c.horizontal_offset = 1000;
+            c.vertical_offset = 1000;
+            c.width = 2000;
+            c.height = 2000;
+        }
+        if let Some(d) = rect.drawing_mut() {
+            d.inst_id = 77;
+        }
+        core.document.sections[0].paragraphs[0].controls.push(Control::Shape(Box::new(rect)));
+        // 연결선: 시작 = 사각형 오른쪽 가운데(3000,2000), 끝 = 빈 곳(8000,5000)
+        if let Control::Shape(ref mut s) = core.document.sections[0].paragraphs[0].controls[ctrl_idx] {
+            if let ShapeObject::Line(ref mut l) = s.as_mut() {
+                l.common.horizontal_offset = 3000;
+                l.common.vertical_offset = 2000;
+                l.common.width = 5000;
+                l.common.height = 3000;
+                l.start = Point { x: 0, y: 0 };
+                l.end = Point { x: 5000, y: 3000 };
+            }
+        }
+        core.update_connector_subject_ids(0, 0, ctrl_idx, 77, 1, 0, 0);
+        // 사각형을 (+1000, +500) 옮긴다
+        let rect_idx = core.document.sections[0].paragraphs[0].controls.len() - 1;
+        if let Control::Shape(ref mut s) = core.document.sections[0].paragraphs[0].controls[rect_idx] {
+            s.common_mut().horizontal_offset = 2000;
+            s.common_mut().vertical_offset = 1500;
+        }
+        core.update_connectors_in_section(0);
+        let Control::Shape(ref s) = core.document.sections[0].paragraphs[0].controls[ctrl_idx] else { panic!() };
+        let ShapeObject::Line(ref l) = s.as_ref() else { panic!() };
+        let (ox, oy) = (l.common.horizontal_offset as i32, l.common.vertical_offset as i32);
+        assert_eq!((ox + l.start.x, oy + l.start.y), (4000, 2500), "붙은 시작 끝은 사각형 오른쪽 가운데를 따라가야 한다");
+        assert_eq!((ox + l.end.x, oy + l.end.y), (8000, 5000), "떨어진 끝은 제자리에 있어야 한다");
     }
 }

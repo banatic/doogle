@@ -71,6 +71,19 @@ impl DocumentCore {
         had_caption
     }
 
+    /// [doogle] 연결선의 연결 대상(SubjectID·연결점). 끝 손잡이 끌기의 되돌리기가 연결을 함께 되살리는 데 쓴다.
+    fn connector_subjects_json(shape: &ShapeObject) -> String {
+        if let ShapeObject::Line(ref line) = shape {
+            if let Some(ref c) = line.connector {
+                return format!(
+                    ",\"startSubjectID\":{},\"startSubjectIndex\":{},\"endSubjectID\":{},\"endSubjectIndex\":{}",
+                    c.start_subject_id, c.start_subject_index, c.end_subject_id, c.end_subject_index
+                );
+            }
+        }
+        String::new()
+    }
+
     fn format_shape_caption_props_json(shape: &ShapeObject) -> String {
         let caption = Self::shape_caption_ref(shape);
         format!(
@@ -366,6 +379,12 @@ impl DocumentCore {
         };
 
         let caption_json = Self::format_shape_caption_props_json(shape);
+        let connector_json = format!(
+            "{}{}{}",
+            connector_json,
+            Self::connector_subjects_json(shape),
+            group_geometry::group_orientation_json(shape)
+        );
         Ok(format!(
             "{{{}{}{}{}{}{}}}",
             common_json, tb_json, extra_json, round_json, connector_json, caption_json
@@ -598,6 +617,8 @@ impl DocumentCore {
         // Group 리사이즈: original_width 유지, current_width만 변경 (렌더러가 스케일 적용)
         // 한컴 방식: 자식은 변경하지 않고, 컨테이너의 current/original 비율로 스케일 결정
         if let crate::model::shape::ShapeObject::Group(ref mut group) = shape {
+            // [doogle] 회전·대칭 — 자식 행렬에 합성한다(크기 처리보다 먼저: 회전은 틀 크기를 바꾼다).
+            group_geometry::apply_group_orientation(group, props_json);
             // [#6806] 묶음도 값이 바뀔 때만 — 파싱값이 `current ≠ common` 인 묶음(corpus 36건)은
             // 같은 봉지를 되먹이면 지문이 흔들려 원본 변환 행렬(#6740)이 지워졌다.
             if let Some(nw) = new_w.filter(|&w| w != width_before) {
@@ -758,6 +779,12 @@ impl DocumentCore {
         };
 
         let caption_json = Self::format_shape_caption_props_json(shape);
+        let connector_json = format!(
+            "{}{}{}",
+            connector_json,
+            Self::connector_subjects_json(shape),
+            group_geometry::group_orientation_json(shape)
+        );
         Ok(format!(
             "{{{}{}{}{}{}{}}}",
             common_json, tb_json, extra_json, round_json, connector_json, caption_json
@@ -954,6 +981,7 @@ impl DocumentCore {
         let caption_changed = Self::apply_shape_caption_props(shape, props_json);
 
         if let crate::model::shape::ShapeObject::Group(ref mut group) = shape {
+            group_geometry::apply_group_orientation(group, props_json);
             // [#6806] 본문 경로와 동형 — 값이 바뀔 때만.
             if let Some(nw) = new_w.filter(|&w| w != width_before) {
                 group.shape_attr.current_width = nw;

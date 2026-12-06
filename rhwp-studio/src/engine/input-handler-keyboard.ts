@@ -263,9 +263,15 @@ type PictureDeleteRef = {
   ci: number;
   type: 'image' | 'shape' | 'equation' | 'group' | 'line' | 'ole';
   cellPath?: CellPathLike;
+  headerFooter?: { kind: 'header' | 'footer'; outerParaIdx: number; outerControlIdx: number };
 };
 
 function deleteSelectedObject(wasm: WasmBridge, ref: PictureDeleteRef): void {
+  // [doogle] 머리말/꼬리말 안 도형 — 같은 번호의 본문 개체를 지우지 않게 머리말 API 로.
+  if (ref.headerFooter && ref.type !== 'image' && ref.type !== 'equation') {
+    wasm.deleteHeaderFooterShapeControl(ref.sec, ref.headerFooter.outerParaIdx, ref.headerFooter.outerControlIdx, ref.ppi, ref.ci);
+    return;
+  }
   if (ref.type === 'image') {
     if (ref.cellPath && ref.cellPath.length > 0) {
       wasm.deleteCellPictureControlByPath(ref.sec, ref.ppi, ref.cellPath, ref.ci);
@@ -845,7 +851,9 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
   }
 
   // ─── 머리말/꼬리말 편집 모드 키보드 처리 ──────────────────
-  if (this.cursor.isInHeaderFooter()) {
+  // [doogle] 머리말 안 개체(그림·도형)를 골랐으면 아래 개체 선택 분기로 넘긴다 — 화살표 옮기기·Delete·Esc 가
+  // 머리말 캐럿 이동·글자 지우기로 먹혀, 고른 개체를 키보드로 다룰 수 없었다.
+  if (this.cursor.isInHeaderFooter() && !this.cursor.isInPictureObjectSelection()) {
     if (dispatchSubmodeGlobalShortcut.call(this, e)) return;
 
     // 선택이 있는 Esc는 선택만 해제한다. Shift+Esc 또는 선택 없는 Esc는 모드 탈출.
@@ -860,6 +868,14 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
       const hfPage = this.cursor.rect?.pageIndex ?? 0;
       this.cursor.exitHeaderFooterMode();
       emitHeaderFooterModeChanged(this.eventBus, this.cursor);
+      // [doogle] 한컴처럼 들어가기 전 본문 자리로 돌아간다(exitHeaderFooterMode 가 되살림). 그 자리가 지금 보던
+      // 쪽이 아니면 화면이 튀지 않게 종전처럼 이 쪽 본문 첫 자리로 간다.
+      const restoredPage = this.cursor.rect?.pageIndex;
+      if (restoredPage === hfPage) {
+        this.afterEdit();
+        this.textarea?.focus();
+        return;
+      }
       // 해당 페이지의 본문 첫 문단 시작점으로 커서 이동
       try {
         const pageInfo = this.wasm.getPageInfo(hfPage);

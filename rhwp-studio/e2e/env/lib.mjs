@@ -243,8 +243,8 @@ export async function visiblePageRegion(ed) {
     const cr = c.getBoundingClientRect();
     const cs = getComputedStyle(c);
     const band = {
-      left: cr.left + parseFloat(cs.paddingLeft), right: cr.left + c.clientWidth - parseFloat(cs.paddingRight),
-      top: cr.top + parseFloat(cs.paddingTop), bottom: cr.top + c.clientHeight - parseFloat(cs.paddingBottom),
+      left: cr.left + parseFloat(cs.paddingLeft), right: cr.left + c.clientWidth,
+      top: cr.top + parseFloat(cs.paddingTop), bottom: cr.top + c.clientHeight,
     };
     const side = document.getElementById('side-panel-host');
     if (side && !side.hidden) {

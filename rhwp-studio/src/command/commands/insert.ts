@@ -121,9 +121,11 @@ export const insertCommands: CommandDef[] = [
       // [doogle] doogle.html 에는 #tb-shape 가 없다 — 그때만 부른 단추(anchorEl)에 붙인다.
       const anchor = document.getElementById('tb-shape') ?? (params?.anchorEl as HTMLElement | undefined);
       if (!anchor) return;
-      // [doogle] 머리말·꼬리말·각주 안에서는 도형을 넣을 수 없다(엔진 경로 없음) — 그리기 전에 알린다.
-      if (services.getInputHandler()?.isInSeparateCaretSpace()) {
-        showToast({ message: '머리말·꼬리말·각주 안에는 아직 도형·글상자를 넣을 수 없습니다.', durationMs: 2500 });
+      // [doogle] 각주·미주 안에서는 도형을 넣을 수 없다(엔진 경로 없음) — 그리기 전에 알린다.
+      // 머리말·꼬리말은 그 문단에 넣는다(InputHandler.createShapeInHeaderFooterRecorded).
+      const ihNow = services.getInputHandler();
+      if (ihNow?.isInSeparateCaretSpace() && !ihNow.isInHeaderFooterEditing()) {
+        showToast({ message: '각주·미주 안에는 아직 도형·글상자를 넣을 수 없습니다.', durationMs: 2500 });
         return;
       }
       showShapePicker(anchor, {
@@ -628,7 +630,9 @@ export const insertCommands: CommandDef[] = [
         // `Control::Picture` 만 받아 거부하므로 도형 삭제로 보낸다. 키보드 Delete 경로
         // (`deleteObjectControl`)와 같은 종류 집합이다.
         if (ref.type === 'shape' || ref.type === 'line' || ref.type === 'group' || ref.type === 'ole') {
-          if (ref.cellPath && ref.cellPath.length > 0) {
+          if (ref.headerFooter) {
+            wasm.deleteHeaderFooterShapeControl(ref.sec, ref.headerFooter.outerParaIdx, ref.headerFooter.outerControlIdx, ref.ppi, ref.ci);
+          } else if (ref.cellPath && ref.cellPath.length > 0) {
             wasm.deleteCellShapeControlByPath(ref.sec, ref.ppi, ref.cellPath, ref.ci);
           } else {
             wasm.deleteShapeControl(ref.sec, ref.ppi, ref.ci);
@@ -868,11 +872,6 @@ function applyRotationDelta(services: import('../types').CommandServices, delta:
   if (!ih) return;
   const ref = ih.getSelectedPictureRef();
   if (!ref || ref.type === 'equation') return;
-  // [doogle] 묶음은 엔진이 회전·대칭 속성을 다루지 않는다 — 조용히 무시하지 말고 알린다. 직선·연결선은 된다.
-  if (ref.type === 'group') {
-    showToast({ message: '묶은 개체는 아직 돌리거나 뒤집을 수 없습니다. 묶기를 풀고 하세요.', durationMs: 3000 });
-    return;
-  }
   const props = getProps(services, ref);
   if (props.sizeProtect) return;
   const cur = ((props.rotationAngle as number) ?? 0);
@@ -893,11 +892,6 @@ function toggleFlip(services: import('../types').CommandServices, key: 'horzFlip
   if (!ih) return;
   const ref = ih.getSelectedPictureRef();
   if (!ref || ref.type === 'equation') return;
-  // [doogle] 묶음은 엔진이 회전·대칭 속성을 다루지 않는다 — 조용히 무시하지 말고 알린다. 직선·연결선은 된다.
-  if (ref.type === 'group') {
-    showToast({ message: '묶은 개체는 아직 돌리거나 뒤집을 수 없습니다. 묶기를 풀고 하세요.', durationMs: 3000 });
-    return;
-  }
   const props = getProps(services, ref);
   if (props.sizeProtect) return;
   const cur = !!props[key];

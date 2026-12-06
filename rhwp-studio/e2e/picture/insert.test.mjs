@@ -141,6 +141,8 @@ export default [
     const pics = await listPictures(ed);
     const pic = pics.find((p) => p.headerFooter);
     assert(pic, `머리말 그림이어야 한다 (${JSON.stringify(pics)})`);
+    // [doogle] 누른 자리가 그림 왼쪽 위 — 머리말 틀 원점을 빼지 않으면 쪽 여백만큼 오른쪽 아래로 밀렸다
+    assert(Math.abs(pic.x - 200) <= 3 && Math.abs(pic.y - hy) <= 3, `머리말 그림이 누른 자리(200,${hy.toFixed(1)})에 있어야 한다: ${JSON.stringify(pic)}`);
     assert(await inPage(ed, (ih) => ih.cursor.isInHeaderFooter()), '넣은 뒤에도 머리말 편집 모드');
     await act(ed, '되돌리기', () => press(ed, 'Control', 'z'));
     assert((await listPictures(ed)).length === before.length, '되돌리기로 머리말 그림 취소');

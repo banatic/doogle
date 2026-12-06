@@ -2264,11 +2264,19 @@ function sameCellPath(a?: CellPathLike, b?: CellPathLike): boolean {
 }
 
 /** 개체 이동 명령용 속성 조회 — cellPath 존재 시 by-path API 로 분기 */
+/** [doogle] 머리말/꼬리말 안 개체 주소 — 있으면 머리말 전용 API 로 보낸다(없으면 같은 번호의 본문 개체를 건드렸다). */
+export type HeaderFooterObjRef = { kind: 'header' | 'footer'; outerParaIdx: number; outerControlIdx: number };
+
 function moveGetProps(
   wasm: WasmBridge, kind: 'image' | 'shape',
-  sec: number, ppi: number, ci: number, cellPath?: CellPathLike,
+  sec: number, ppi: number, ci: number, cellPath?: CellPathLike, hf?: HeaderFooterObjRef,
 ): { horzOffset: number; vertOffset: number } {
   const nested = !!cellPath && cellPath.length > 0;
+  if (hf) {
+    return (kind === 'shape'
+      ? wasm.getHeaderFooterShapeProperties(sec, hf.outerParaIdx, hf.outerControlIdx, ppi, ci)
+      : wasm.getHeaderFooterPictureProperties(sec, hf.outerParaIdx, hf.outerControlIdx, ppi, ci)) as any;
+  }
   if (kind === 'shape') {
     return nested ? wasm.getCellShapePropertiesByPath(sec, ppi, cellPath!, ci) : wasm.getShapeProperties(sec, ppi, ci);
   }
@@ -2279,9 +2287,14 @@ function moveGetProps(
 function moveSetProps(
   wasm: WasmBridge, kind: 'image' | 'shape',
   sec: number, ppi: number, ci: number, cellPath: CellPathLike | undefined,
-  props: Record<string, unknown>,
+  props: Record<string, unknown>, hf?: HeaderFooterObjRef,
 ): void {
   const nested = !!cellPath && cellPath.length > 0;
+  if (hf) {
+    if (kind === 'shape') wasm.setHeaderFooterShapeProperties(sec, hf.outerParaIdx, hf.outerControlIdx, ppi, ci, props);
+    else wasm.setHeaderFooterPictureProperties(sec, hf.outerParaIdx, hf.outerControlIdx, ppi, ci, props);
+    return;
+  }
   if (kind === 'shape') {
     if (nested) { wasm.setCellShapePropertiesByPath(sec, ppi, cellPath!, ci, props); return; }
     wasm.setShapeProperties(sec, ppi, ci, props);
@@ -2295,6 +2308,26 @@ function moveSetProps(
  *  예전에는 끌기 완료 지점만 불러, Ctrl+Z 로 개체가 돌아가도 연결선 끝은 옮긴 자리에 남았다. */
 function refreshConnectors(wasm: WasmBridge, sec: number): void {
   try { wasm.updateConnectorsInSection(sec); } catch { /* 연결선 없음·지원 안 함 */ }
+}
+
+/**
+ * [doogle] 연결선을 통째로 옮기기 직전에 부른다 — 도형에 붙은 끝이 있으면 떼어 내고 원래 연결 대상을 돌려준다.
+ * 붙은 채로 두면 엔진의 연결선 갱신이 끝을 원래 도형으로 되돌려 끌기·화살표가 아무것도 안 바꾸고 되돌리기 기록만 남았다.
+ * 연결선이 아니거나 붙은 끝이 없으면 null.
+ */
+export function detachConnectorForMove(
+  wasm: WasmBridge, r: { sec: number; ppi: number; ci: number; type?: string; cellPath?: CellPathLike },
+): ConnectorSubjects | null {
+  if (r.type !== 'line' || (r.cellPath && r.cellPath.length)) return null;
+  try {
+    const p = wasm.getShapeProperties(r.sec, r.ppi, r.ci) as any;
+    if (!p || typeof p.startSubjectID !== 'number') return null;
+    const before: ConnectorSubjects = [p.startSubjectID, p.startSubjectIndex ?? 0, p.endSubjectID ?? 0, p.endSubjectIndex ?? 0];
+    if (!before[0] && !before[2]) return null;
+    // 연결점 번호는 둔다 — 꺾인·곡선 연결선의 꺾임 방향이 그 번호로 정해진다.
+    wasm.setConnectorSubjects(r.sec, r.ppi, r.ci, 0, before[1], 0, before[3]);
+    return before;
+  } catch { return null; }
 }
 
 export class MovePictureCommand implements EditCommand {
@@ -2311,16 +2344,18 @@ export class MovePictureCommand implements EditCommand {
     private origVertOffset: number,
     private cellPath?: CellPathLike,
     timestamp?: number,
+    _unused?: unknown,
+    private hf?: HeaderFooterObjRef,
   ) {
     this.timestamp = timestamp ?? Date.now();
   }
 
   execute(wasm: WasmBridge): DocumentPosition {
-    const props = moveGetProps(wasm, 'image', this.sec, this.ppi, this.ci, this.cellPath);
+    const props = moveGetProps(wasm, 'image', this.sec, this.ppi, this.ci, this.cellPath, this.hf);
     moveSetProps(wasm, 'image', this.sec, this.ppi, this.ci, this.cellPath, {
       horzOffset: props.horzOffset + this.deltaH,
       vertOffset: props.vertOffset + this.deltaV,
-    });
+    }, this.hf);
     refreshConnectors(wasm, this.sec);
     return { sectionIndex: this.sec, paragraphIndex: this.ppi, charOffset: 0 };
   }
@@ -2329,7 +2364,7 @@ export class MovePictureCommand implements EditCommand {
     moveSetProps(wasm, 'image', this.sec, this.ppi, this.ci, this.cellPath, {
       horzOffset: this.origHorzOffset,
       vertOffset: this.origVertOffset,
-    });
+    }, this.hf);
     refreshConnectors(wasm, this.sec);
     return { sectionIndex: this.sec, paragraphIndex: this.ppi, charOffset: 0 };
   }
@@ -2340,7 +2375,7 @@ export class MovePictureCommand implements EditCommand {
     if (!sameCellPath(other.cellPath, this.cellPath)) return null;
     if (other.timestamp - this.timestamp > 500) return null;
 
-    return new MovePictureCommand(
+    const merged: EditCommand = new MovePictureCommand(
       this.sec, this.ppi, this.ci,
       this.deltaH + other.deltaH,
       this.deltaV + other.deltaV,
@@ -2348,7 +2383,13 @@ export class MovePictureCommand implements EditCommand {
       this.origVertOffset,
       this.cellPath,
       this.timestamp,
+      undefined,
+      this.hf,
     );
+    // [doogle] 머리말 편집 문맥(기록 때 붙인 것)을 합친 명령에도 잇는다
+    const ctx = (this as EditCommand).editContext;
+    if (ctx) merged.editContext = ctx;
+    return merged;
   }
 }
 
@@ -2366,16 +2407,20 @@ export class MoveShapeCommand implements EditCommand {
     private origVertOffset: number,
     private cellPath?: CellPathLike,
     timestamp?: number,
+    /** [doogle] 통째로 옮기며 떼어 낸 연결선의 원래 연결 대상(`detachConnectorForMove`). 되돌리면 다시 붙인다. */
+    private connectorSubjects?: ConnectorSubjects | null,
+    private hf?: HeaderFooterObjRef,
   ) {
     this.timestamp = timestamp ?? Date.now();
   }
 
   execute(wasm: WasmBridge): DocumentPosition {
-    const props = moveGetProps(wasm, 'shape', this.sec, this.ppi, this.ci, this.cellPath);
+    if (this.connectorSubjects) wasm.setConnectorSubjects(this.sec, this.ppi, this.ci, 0, this.connectorSubjects[1], 0, this.connectorSubjects[3]);
+    const props = moveGetProps(wasm, 'shape', this.sec, this.ppi, this.ci, this.cellPath, this.hf);
     moveSetProps(wasm, 'shape', this.sec, this.ppi, this.ci, this.cellPath, {
       horzOffset: props.horzOffset + this.deltaH,
       vertOffset: props.vertOffset + this.deltaV,
-    });
+    }, this.hf);
     refreshConnectors(wasm, this.sec);
     return { sectionIndex: this.sec, paragraphIndex: this.ppi, charOffset: 0 };
   }
@@ -2384,7 +2429,8 @@ export class MoveShapeCommand implements EditCommand {
     moveSetProps(wasm, 'shape', this.sec, this.ppi, this.ci, this.cellPath, {
       horzOffset: this.origHorzOffset,
       vertOffset: this.origVertOffset,
-    });
+    }, this.hf);
+    if (this.connectorSubjects) wasm.setConnectorSubjects(this.sec, this.ppi, this.ci, ...this.connectorSubjects);
     refreshConnectors(wasm, this.sec);
     return { sectionIndex: this.sec, paragraphIndex: this.ppi, charOffset: 0 };
   }
@@ -2395,7 +2441,7 @@ export class MoveShapeCommand implements EditCommand {
     if (!sameCellPath(other.cellPath, this.cellPath)) return null;
     if (other.timestamp - this.timestamp > 500) return null;
 
-    return new MoveShapeCommand(
+    const merged: EditCommand = new MoveShapeCommand(
       this.sec, this.ppi, this.ci,
       this.deltaH + other.deltaH,
       this.deltaV + other.deltaV,
@@ -2403,7 +2449,12 @@ export class MoveShapeCommand implements EditCommand {
       this.origVertOffset,
       this.cellPath,
       this.timestamp,
+      this.connectorSubjects ?? other.connectorSubjects,
+      this.hf,
     );
+    const ctx = (this as EditCommand).editContext;
+    if (ctx) merged.editContext = ctx;
+    return merged;
   }
 }
 
@@ -2416,6 +2467,7 @@ export type ObjectResizeTarget = {
   ci: number;
   type: string;
   cellPath?: CellPathLike;
+  headerFooter?: HeaderFooterObjRef;
   before: Record<string, unknown>;
   after: Record<string, unknown>;
 };
@@ -2436,6 +2488,10 @@ export class ResizeObjectCommand implements EditCommand {
   }
 
   private setProps(wasm: WasmBridge, target: ObjectResizeTarget, props: Record<string, unknown>): void {
+    if (target.headerFooter && (target.type === 'image' || target.type === 'shape' || target.type === 'line' || target.type === 'group')) {
+      moveSetProps(wasm, target.type === 'image' ? 'image' : 'shape', target.sec, target.ppi, target.ci, undefined, props, target.headerFooter);
+      return;
+    }
     if (target.type === 'shape' || target.type === 'line' || target.type === 'group' || target.type === 'ole') {
       if (target.cellPath && target.cellPath.length > 0) {
         wasm.setCellShapePropertiesByPath(target.sec, target.ppi, target.cellPath, target.ci, props);
@@ -2485,6 +2541,9 @@ export class ResizeObjectCommand implements EditCommand {
  * 사후 기록한다(execute 는 redo 경로에서만 재적용). before/after 는 글로벌 끝점 좌표
  * (HWPUNIT)이며 moveLineEndpoint 는 절대 좌표 setter 라 역연산이 자명하다.
  */
+/** [doogle] 연결선 연결 대상: [시작 SubjectID, 시작 연결점, 끝 SubjectID, 끝 연결점]. */
+export type ConnectorSubjects = [number, number, number, number];
+
 export class MoveLineEndpointCommand implements EditCommand {
   readonly type = 'moveLineEndpoint';
   readonly timestamp: number;
@@ -2496,17 +2555,22 @@ export class MoveLineEndpointCommand implements EditCommand {
     private before: LineEndpointsLike,
     private after: LineEndpointsLike,
     timestamp?: number,
+    /** [doogle] 연결선 연결 대상 [시작 ID, 시작 점, 끝 ID, 끝 점] — 끝을 떼거나 다시 붙인 끌기만. */
+    private subjectsBefore?: ConnectorSubjects,
+    private subjectsAfter?: ConnectorSubjects,
   ) {
     this.timestamp = timestamp ?? Date.now();
   }
 
   execute(wasm: WasmBridge): DocumentPosition {
+    if (this.subjectsAfter) wasm.setConnectorSubjects(this.sec, this.ppi, this.ci, ...this.subjectsAfter);
     wasm.moveLineEndpoint(this.sec, this.ppi, this.ci,
       this.after.sx, this.after.sy, this.after.ex, this.after.ey);
     return { sectionIndex: this.sec, paragraphIndex: this.ppi, charOffset: 0 };
   }
 
   undo(wasm: WasmBridge): DocumentPosition {
+    if (this.subjectsBefore) wasm.setConnectorSubjects(this.sec, this.ppi, this.ci, ...this.subjectsBefore);
     wasm.moveLineEndpoint(this.sec, this.ppi, this.ci,
       this.before.sx, this.before.sy, this.before.ex, this.before.ey);
     return { sectionIndex: this.sec, paragraphIndex: this.ppi, charOffset: 0 };

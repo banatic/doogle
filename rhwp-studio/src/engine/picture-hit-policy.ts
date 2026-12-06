@@ -26,6 +26,22 @@ export function isSupportedPictureControl(control: {
 }
 
 /**
+ * [doogle] 머리말/꼬리말 편집 중에는 그 영역의 도형·직선·묶음도 머리말 전용 API 로 다룬다
+ * (`getHeaderFooterShapeProperties` 등). 본문 편집 중에는 종전처럼 고르지 않는다 — 본문을 누르다
+ * 머리말 개체가 잡히면 안 된다.
+ */
+export function isSupportedControlInMode(control: {
+  type?: string;
+  headerFooter?: unknown;
+  missing?: boolean;
+  cellPath?: unknown;
+}, inHeaderFooter: boolean): boolean {
+  if (isSupportedPictureControl(control)) return true;
+  return inHeaderFooter && !!control.headerFooter && !control.cellPath
+    && (control.type === 'shape' || control.type === 'line' || control.type === 'group');
+}
+
+/**
  * 개체의 전체 셀 경로 다음 항목이 그 개체를 가리킬 때만 자손 관계다.
  * control 번호는 각 셀 문단 안에서 다시 시작하므로, 앞선 깊이의 같은 번호나
  * 형제 셀의 번호를 조상으로 오인해 독립 도형 클릭을 뒤 그림으로 바꾸면 안 된다.

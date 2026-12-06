@@ -1625,7 +1625,7 @@ impl DocumentCore {
     /// [#4347] 확장 컨트롤이 끼어들 `controls` 자리 — **글자 차례**를 따른다.
     ///
     /// 끝에 붙이면 자리표가 뒤죽박죽이 된다. 새 번호·수식·각주 경로가 쓰는 규약과 같다.
-    fn control_insert_index(
+    pub(super) fn control_insert_index(
         paragraph: &crate::model::paragraph::Paragraph,
         char_offset: usize,
     ) -> usize {
@@ -1642,7 +1642,7 @@ impl DocumentCore {
     /// `control_text_positions()` 가 `char_offsets` 의 **갭**으로 되짚는다. 삽입이 그 갭을
     /// 안 만들면 컨트롤이 자리를 잃고 문단 끝 폴백으로 떨어진다 — 그림 앵커가 20 대신 406
     /// 이던 것이 그 탓이다. 수식·각주 경로가 이미 이 꼴이다.
-    fn leave_coordinate_trace(
+    pub(super) fn leave_coordinate_trace(
         paragraph: &mut crate::model::paragraph::Paragraph,
         control_idx: usize,
         char_offset: usize,
@@ -2120,6 +2120,10 @@ impl DocumentCore {
             )));
         }
 
+        // [doogle] 종이 좌표 → 머리말/꼬리말 틀 기준(렌더러 계약). 빼지 않으면 쪽 여백만큼 밀려 그려졌다.
+        let (fx, fy) = self.header_footer_frame_origin_hu(section_idx, is_header);
+        let paper_offset_x_hu = paper_offset_x_hu.map(|x| x - fx);
+        let paper_offset_y_hu = paper_offset_y_hu.map(|y| y - fy);
         let position_id = self.register_embedded_bin_data(image_data, extension);
         let common_attr: u32 = (4 << 15) | (2 << 18) | (1 << 26);
         let common = CommonObjAttr {
@@ -2130,8 +2134,8 @@ impl DocumentCore {
             vert_rel_to: VertRelTo::Paper,
             horz_rel_to: HorzRelTo::Paper,
             text_wrap: crate::model::shape::TextWrap::Square,
-            horizontal_offset: paper_offset_x_hu.unwrap_or(0).max(0) as u32,
-            vertical_offset: paper_offset_y_hu.unwrap_or(0).max(0) as u32,
+            horizontal_offset: paper_offset_x_hu.unwrap_or(0) as u32,
+            vertical_offset: paper_offset_y_hu.unwrap_or(0) as u32,
             width,
             height,
             z_order: 1,

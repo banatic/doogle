@@ -146,4 +146,55 @@ export default [
     const st = await drawState(ed);
     c.ok(!drawModeLeft(st), `모드가 남으면 안 된다 ${fmt(st)}`);
   })),
+
+  T('머리말 도형: 끈 자리·크기 → 되돌리기/다시 하기 → 골라 화살표로 옮기기·되돌리기 → 지우기·되돌리기 → hwp·hwpx 왕복', async ({ ed }) => withChecks(async (c) => {
+    const { redo, undo, saveAndReopen, pickShape: pick } = await import('./lib.mjs');
+    await newBlank(ed); await typeText(ed, 'body');
+    await clickRibbon(ed, 'page:header-create', 'page');
+    await sleep(300);
+    await typeText(ed, 'H');
+    const hfShapes = async () => (await allShapesIncludingHF(ed)).filter((x) => x.headerFooter);
+    await pick(ed, 'rectangle');
+    await act(ed, '머리말에 사각형 그리기', () => dragDrawPage(ed, 0, { x: 300, y: 50 }, { x: 380, y: 90 }), { c });
+    let hs = await hfShapes();
+    c.eq(hs.length, 1, `머리말 도형 1개: ${fmt(hs)}`);
+    const s0 = hs[0];
+    c.ok(s0 && near(s0.x, 300, 3) && near(s0.y, 50, 3) && near(s0.w, 80, 3) && near(s0.h, 40, 3), `끈 자리·크기 (300,50) 80×40: ${fmt(box(s0))}`);
+    c.eq((await shapes(ed)).length, 0, '본문에는 없다');
+
+    await act(ed, 'Ctrl+Z', () => undo(ed), { c });
+    c.eq((await hfShapes()).length, 0, '되돌리면 머리말 도형이 없어진다');
+    await act(ed, 'Ctrl+Y', () => redo(ed), { c });
+    c.eq((await hfShapes()).length, 1, '다시 하기로 돌아온다');
+
+    // 머리말 편집 중 도형을 눌러 골라 화살표로 옮긴다
+    const p = await pageToClient(ed, 0, 340, 50.5);
+    await act(ed, '머리말 도형 누르기', async () => { await ed.page.mouse.click(p.x, p.y); await sleep(250); }, { c });
+    const sel = await selected(ed);
+    c.ok(sel?.ref?.headerFooter, `머리말 도형이 골라져야 한다: ${fmt(sel)}`);
+    if (sel?.ref?.headerFooter) {
+      await act(ed, '→ ×3', async () => { for (let i = 0; i < 3; i++) await press(ed, 'ArrowRight'); }, { c });
+      hs = await hfShapes();
+      c.ok(hs[0] && hs[0].x > s0.x + 0.5 && near(hs[0].y, s0.y, 0.6), `화살표로 오른쪽으로 옮겨진다: ${fmt(box(hs[0]))}`);
+      c.eq((await shapes(ed)).length, 0, '옮겨도 본문 개체는 생기지 않는다');
+      await act(ed, 'Ctrl+Z', () => undo(ed), { c });
+      hs = await hfShapes();
+      c.ok(hs[0] && near(hs[0].x, s0.x, 0.6), `되돌리면 제자리: ${fmt(box(hs[0]))}`);
+      const p2 = await pageToClient(ed, 0, 340, 50.5);
+      await ed.page.mouse.click(p2.x, p2.y); await sleep(250);
+      await act(ed, 'Delete', () => press(ed, 'Delete'), { c });
+      c.eq((await hfShapes()).length, 0, 'Delete 로 머리말 도형이 지워진다');
+      c.eq(await bodyText(ed), 'body', '본문 글 그대로');
+      await act(ed, 'Ctrl+Z', () => undo(ed), { c });
+      c.eq((await hfShapes()).length, 1, '지우기를 되돌리면 돌아온다');
+    }
+    await ed.page.keyboard.press('Escape'); await sleep(150);
+    await ed.page.keyboard.press('Escape'); await sleep(150);
+    for (const f of ['hwp', 'hwpx']) {
+      await act(ed, `${f} 저장·다시 열기`, () => saveAndReopen(ed, `hf-shape-${Date.now()}`, f), { c });
+      hs = await hfShapes();
+      c.ok(hs.length === 1 && near(hs[0].x, 300, 3) && near(hs[0].y, 50, 3) && near(hs[0].w, 80, 3), `${f} 다시 열어도 머리말 도형 그대로: ${fmt(hs.map(box))}`);
+      c.eq((await shapes(ed)).length, 0, `${f} 다시 열어도 본문에는 없다`);
+    }
+  })),
 ];

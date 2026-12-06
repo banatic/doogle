@@ -5479,6 +5479,98 @@ impl HwpDocument {
     /// json: `{"sectionIdx":N,"paraIdx":N,"charOffset":N,"width":N,"height":N,
     ///         "horzOffset":N,"vertOffset":N,"treatAsChar":bool,"textWrap":"Square"}`
     /// 반환: JSON `{"ok":true,"paraIdx":<N>,"controlIdx":0}`
+    /// [doogle] 머리말/꼬리말 편집 중에 그린 도형을 그 머리말/꼬리말 문단에 넣는다.
+    /// JSON 키: `createShapeControl` 과 같고(`sectionIdx`, `charOffset`, `width`…, 오프셋은 종이 기준)
+    /// 더해서 `isHeader`, `applyTo`, `hfParaIdx`. 반환: `{"ok":true,"outerParaIdx","outerControlIdx","paraIdx","controlIdx"}`.
+    #[wasm_bindgen(js_name = createShapeInHeaderFooter)]
+    pub fn create_shape_in_header_footer(&mut self, json: &str) -> Result<String, JsValue> {
+        let shape_type = json_str(json, "shapeType").unwrap_or_else(|| "rectangle".to_string());
+        let polygon_points: Vec<crate::model::Point> = if shape_type == "polygon" {
+            Self::parse_polygon_points(json)
+        } else {
+            Vec::new()
+        };
+        self.create_shape_in_header_footer_native(
+            json_u32(json, "sectionIdx").unwrap_or(0) as usize,
+            json_bool(json, "isHeader").unwrap_or(true),
+            json_u32(json, "applyTo").unwrap_or(0) as u8,
+            json_u32(json, "hfParaIdx").unwrap_or(0) as usize,
+            json_u32(json, "charOffset").unwrap_or(0) as usize,
+            json_u32(json, "width").unwrap_or(8504),
+            json_u32(json, "height").unwrap_or(8504),
+            json_u32(json, "horzOffset").unwrap_or(0),
+            json_u32(json, "vertOffset").unwrap_or(0),
+            &json_str(json, "textWrap").unwrap_or_else(|| "InFrontOfText".to_string()),
+            &shape_type,
+            json_bool(json, "lineFlipX").unwrap_or(false),
+            json_bool(json, "lineFlipY").unwrap_or(false),
+            &polygon_points,
+        )
+        .map_err(|e| e.into())
+    }
+
+    /// [doogle] 머리말/꼬리말 안 도형 속성 조회 (`getShapeProperties` 와 같은 JSON).
+    #[wasm_bindgen(js_name = getHeaderFooterShapeProperties)]
+    pub fn get_header_footer_shape_properties(
+        &self,
+        sec: u32,
+        outer_para: u32,
+        outer_ctrl: u32,
+        para: u32,
+        ci: u32,
+    ) -> Result<String, JsValue> {
+        self.get_header_footer_shape_properties_native(
+            sec as usize,
+            outer_para as usize,
+            outer_ctrl as usize,
+            para as usize,
+            ci as usize,
+        )
+        .map_err(|e| e.into())
+    }
+
+    /// [doogle] 머리말/꼬리말 안 도형 속성 적용 (`setShapeProperties` 와 같은 키).
+    #[wasm_bindgen(js_name = setHeaderFooterShapeProperties)]
+    pub fn set_header_footer_shape_properties(
+        &mut self,
+        sec: u32,
+        outer_para: u32,
+        outer_ctrl: u32,
+        para: u32,
+        ci: u32,
+        props_json: &str,
+    ) -> Result<String, JsValue> {
+        self.set_header_footer_shape_properties_native(
+            sec as usize,
+            outer_para as usize,
+            outer_ctrl as usize,
+            para as usize,
+            ci as usize,
+            props_json,
+        )
+        .map_err(|e| e.into())
+    }
+
+    /// [doogle] 머리말/꼬리말 안 도형 지우기.
+    #[wasm_bindgen(js_name = deleteHeaderFooterShapeControl)]
+    pub fn delete_header_footer_shape_control(
+        &mut self,
+        sec: u32,
+        outer_para: u32,
+        outer_ctrl: u32,
+        para: u32,
+        ci: u32,
+    ) -> Result<String, JsValue> {
+        self.delete_header_footer_shape_control_native(
+            sec as usize,
+            outer_para as usize,
+            outer_ctrl as usize,
+            para as usize,
+            ci as usize,
+        )
+        .map_err(|e| e.into())
+    }
+
     #[wasm_bindgen(js_name = createShapeControl)]
     pub fn create_shape_control(&mut self, json: &str) -> Result<String, JsValue> {
         let sec = json_u32(json, "sectionIdx").unwrap_or(0) as usize;
@@ -5719,6 +5811,30 @@ impl HwpDocument {
             json_i32(options_json, "ey").unwrap_or(0),
         )
         .map_err(|e| e.into())
+    }
+
+    /// [doogle] 연결선의 연결 대상(SubjectID·연결점 0=상 1=우 2=하 3=좌)을 바꾼다. 0 은 이어지지 않음.
+    /// 끝 손잡이를 빈 곳으로 끌어 떼어 내거나 다른 도형의 연결점에 다시 붙일 때 쓴다.
+    #[wasm_bindgen(js_name = setConnectorSubjects)]
+    pub fn set_connector_subjects(
+        &mut self,
+        sec: u32,
+        para: u32,
+        ci: u32,
+        start_subject_id: u32,
+        start_subject_index: u32,
+        end_subject_id: u32,
+        end_subject_index: u32,
+    ) {
+        self.update_connector_subject_ids(
+            sec as usize,
+            para as usize,
+            ci as usize,
+            start_subject_id,
+            start_subject_index,
+            end_subject_id,
+            end_subject_index,
+        );
     }
 
     /// 구역 내 모든 연결선의 좌표를 연결된 도형 위치에 맞게 갱신한다.
