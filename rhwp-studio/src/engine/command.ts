@@ -2291,6 +2291,12 @@ function moveSetProps(
   wasm.setPictureProperties(sec, ppi, ci, props);
 }
 
+/** [doogle] 개체를 옮기거나 크기를 바꾼 뒤(되돌리기 포함) 그 구역의 연결선 끝을 이어진 개체에 다시 맞춘다.
+ *  예전에는 끌기 완료 지점만 불러, Ctrl+Z 로 개체가 돌아가도 연결선 끝은 옮긴 자리에 남았다. */
+function refreshConnectors(wasm: WasmBridge, sec: number): void {
+  try { wasm.updateConnectorsInSection(sec); } catch { /* 연결선 없음·지원 안 함 */ }
+}
+
 export class MovePictureCommand implements EditCommand {
   readonly type = 'movePicture';
   readonly timestamp: number;
@@ -2315,6 +2321,7 @@ export class MovePictureCommand implements EditCommand {
       horzOffset: props.horzOffset + this.deltaH,
       vertOffset: props.vertOffset + this.deltaV,
     });
+    refreshConnectors(wasm, this.sec);
     return { sectionIndex: this.sec, paragraphIndex: this.ppi, charOffset: 0 };
   }
 
@@ -2323,6 +2330,7 @@ export class MovePictureCommand implements EditCommand {
       horzOffset: this.origHorzOffset,
       vertOffset: this.origVertOffset,
     });
+    refreshConnectors(wasm, this.sec);
     return { sectionIndex: this.sec, paragraphIndex: this.ppi, charOffset: 0 };
   }
 
@@ -2368,6 +2376,7 @@ export class MoveShapeCommand implements EditCommand {
       horzOffset: props.horzOffset + this.deltaH,
       vertOffset: props.vertOffset + this.deltaV,
     });
+    refreshConnectors(wasm, this.sec);
     return { sectionIndex: this.sec, paragraphIndex: this.ppi, charOffset: 0 };
   }
 
@@ -2376,6 +2385,7 @@ export class MoveShapeCommand implements EditCommand {
       horzOffset: this.origHorzOffset,
       vertOffset: this.origVertOffset,
     });
+    refreshConnectors(wasm, this.sec);
     return { sectionIndex: this.sec, paragraphIndex: this.ppi, charOffset: 0 };
   }
 
@@ -2446,6 +2456,7 @@ export class ResizeObjectCommand implements EditCommand {
       this.setProps(wasm, target, target.after);
     }
     const first = this.targets[0];
+    if (first) refreshConnectors(wasm, first.sec);
     return { sectionIndex: first?.sec ?? 0, paragraphIndex: first?.ppi ?? 0, charOffset: 0 };
   }
 
@@ -2460,6 +2471,7 @@ export class ResizeObjectCommand implements EditCommand {
         : target.before);
     }
     const first = this.targets[0];
+    if (first) refreshConnectors(wasm, first.sec);
     return { sectionIndex: first?.sec ?? 0, paragraphIndex: first?.ppi ?? 0, charOffset: 0 };
   }
 

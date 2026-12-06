@@ -734,6 +734,12 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
       }
       return;
     }
+    // [doogle] Enter 로도 끝낸다 — 예전에는 무시되어 모드가 남았다
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      this.finishPolygonDrawing();
+      return;
+    }
     if (e.key === 'Backspace') {
       e.preventDefault();
       this.polygonPoints.pop();

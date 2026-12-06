@@ -65,6 +65,12 @@ export class CommandDispatcher {
       return { ok: false, reason: 'disabled' };
     }
 
+    // [doogle] 다른 명령을 쓰면 진행 중인 그리기 모드(도형·글상자·그림·다각형·연결선)를 끝낸다 — 남아 있으면 다음
+    // 본문 누르기가 캐럿 대신 도형을 만들고, 연결선·다각형 모드에서는 키가 모두 버려졌다. 확대·축소는 그대로 둔다.
+    if (!commandId.startsWith('view:zoom')) {
+      try { this.services.getInputHandler()?.cancelDrawingModes(); } catch { /* 입력 처리기 없음 */ }
+    }
+
     try {
       def.execute(this.services, params);
       // 커맨드 실행 후 UI 상태 갱신 알림

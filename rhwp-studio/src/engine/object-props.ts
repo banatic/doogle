@@ -39,7 +39,8 @@ export type ObjectPropsRef = {
  * 되돌리기가 다른 개체를 만지므로 **둘은 반드시 같은 모양이어야 한다.**
  */
 export function getObjectProps(wasm: WasmBridge, ref: ObjectPropsRef): Record<string, unknown> {
-  if (ref.type === 'shape') {
+  // [doogle] 직선·연결선·묶음도 엔진에서는 도형(Control::Shape) — 그림 API 로 보내면 "그림이 아닙니다"로 실패했다
+  if (ref.type === 'shape' || ref.type === 'line' || ref.type === 'group') {
     if (ref.cellPath && ref.cellPath.length > 0) {
       return wasm.getCellShapePropertiesByPath(ref.sec, ref.ppi, ref.cellPath, ref.ci) as unknown as Record<string, unknown>;
     }
@@ -73,7 +74,8 @@ export function setObjectProps(
   ref: ObjectPropsRef,
   props: Record<string, unknown>,
 ): unknown {
-  if (ref.type === 'shape') {
+  // [doogle] 직선·연결선·묶음도 엔진에서는 도형(Control::Shape) — 그림 API 로 보내면 "그림이 아닙니다"로 실패했다
+  if (ref.type === 'shape' || ref.type === 'line' || ref.type === 'group') {
     if (ref.cellPath && ref.cellPath.length > 0) {
       return wasm.setCellShapePropertiesByPath(ref.sec, ref.ppi, ref.cellPath, ref.ci, props);
     }

@@ -53,6 +53,7 @@ import * as _table from './input-handler-table';
 import * as _keyboard from './input-handler-keyboard';
 import * as _text from './input-handler-text';
 import * as _picture from './input-handler-picture';
+import * as _connector from './input-handler-connector';
 import { computeHangingIndentPx } from './hanging-indent';
 import { isPageLocalTextEditCommand, type PageLocalTextEditOptions } from './input-edit-invalidation';
 import type { NavigationKeyInput } from './navigation-keymap';
@@ -919,10 +920,51 @@ export class InputHandler {
 
   /** 그림 배치 모드 진입: 파일 선택 후 호출. 마우스로 영역 지정 대기 */
   enterImagePlacementMode(data: Uint8Array, ext: string, naturalWidth: number, naturalHeight: number, fileName: string = ''): void {
+    this.cancelDrawingModes();
     this.imagePlacementMode = true;
     this.imagePlacementData = { data, ext, fileName, naturalWidth, naturalHeight };
     this.imagePlacementDrag = null;
     this.container.style.cursor = 'crosshair';
+    this.focusForDrawingKeys();
+  }
+
+  /**
+   * [doogle] 진행 중인 그리기·배치 모드(도형·글상자·그림·다각형·연결선)를 모두 끝낸다.
+   * 예전에는 모드를 끄는 곳이 Esc 와 완료 지점뿐이라, 도형을 고른 뒤 다른 명령을 쓰거나 다른 도형을 고르면
+   * 모드가 남거나 둘이 겹쳤다 — 다음 본문 누르기가 캐럿 대신 30mm 사각형을 만들고, 연결선·다각형 모드에서는
+   * 키 입력이 모두 버려졌다. 명령 실행기(dispatcher)와 모드 진입마다 부른다.
+   */
+  cancelDrawingModes(): void {
+    if (this.connectorDrawingMode) _connector.exitConnectorDrawingMode.call(this);
+    if (this.polygonDrawingMode) this.cancelPolygonDrawing();
+    if (this.textboxPlacementMode) this.cancelTextboxPlacement();
+    if (this.imagePlacementMode) this.cancelImagePlacement();
+  }
+
+  /** 그리기 모드 중에 Esc·Enter·Backspace 가 입력 처리기에 닿도록 편집 textarea 에 초점을 둔다.
+   *  고르기 판 단추를 누르면 초점이 그 단추로 갔다가 단추가 사라지며 body 로 빠진다. */
+  private focusForDrawingKeys(): void {
+    try { this.textarea?.focus({ preventScroll: true }); } catch { /* 없음 */ }
+  }
+
+  /** 그리기 모드가 켜져 있는가 */
+  isInDrawingMode(): boolean {
+    return this.connectorDrawingMode || this.polygonDrawingMode || this.textboxPlacementMode || this.imagePlacementMode;
+  }
+
+  /**
+   * [doogle] 그려 넣는 도형을 붙일 본문 문단 — 그린 자리(화면 점) 아래의 문단. 예전에는 캐럿 문단에 붙여,
+   * 캐럿이 1쪽에 있는 채 3쪽에 그리면 도형이 1쪽 같은 자리에 생겼다(오프셋은 그린 쪽 기준 종이 좌표라).
+   * 표 칸·글상자 위면 그것을 지닌 본문 문단 처음. 못 찾으면 null(호출부가 캐럿 문단을 쓴다).
+   */
+  private shapeAnchorAt(clientX: number, clientY: number): { sectionIndex: number; paragraphIndex: number; charOffset: number } | null {
+    if (this.isInSeparateCaretSpace()) return null;
+    const ht = this.hitTestFromClientPoint(clientX, clientY);
+    if (!ht || ht.sectionIndex === undefined) return null;
+    if (ht.parentParaIndex !== undefined) {
+      return { sectionIndex: ht.sectionIndex, paragraphIndex: ht.parentParaIndex, charOffset: 0 };
+    }
+    return { sectionIndex: ht.sectionIndex, paragraphIndex: ht.paragraphIndex, charOffset: ht.charOffset ?? 0 };
   }
 
   /**
@@ -1125,16 +1167,19 @@ export class InputHandler {
 
   /** 글상자 배치 모드 진입: 메뉴에서 호출. 마우스로 영역 지정 대기 */
   enterTextboxPlacementMode(): void {
+    this.cancelDrawingModes();
     // 글상자는 백엔드에서 text_box(내부 문단)를 가진 도형으로 생성되어야 한다.
     // 'rectangle'을 전달하면 text_box 없는 Rectangle이 만들어져 커서 진입·타이핑·붙여넣기가 모두 실패한다(#1280).
     this.shapePlacementType = 'textbox';
     this.textboxPlacementMode = true;
     this.textboxPlacementDrag = null;
     this.container.style.cursor = 'crosshair';
+    this.focusForDrawingKeys();
   }
 
   /** 도형 배치 모드 진입 (도형 타입 지정) */
   enterShapePlacementMode(shapeType: string): void {
+    this.cancelDrawingModes();
     this.shapePlacementType = shapeType;
     if (shapeType.startsWith('connector-')) {
       // 연결선: 개체 연결점 클릭→드래그→연결점 모드
@@ -1153,6 +1198,7 @@ export class InputHandler {
       this.textboxPlacementDrag = null;
       this.container.style.cursor = 'crosshair';
     }
+    this.focusForDrawingKeys();
   }
 
   /** 다각형 그리기: 꼭짓점 추가 (클릭) */
@@ -1212,8 +1258,11 @@ export class InputHandler {
 
   /** 다각형 그리기: 완료 (더블클릭 또는 시작점 근접) */
   private finishPolygonDrawing(): void {
-    const pts = this.polygonPoints;
-    if (pts.length < 2) { this.cancelPolygonDrawing(); return; }
+    // [doogle] 잇달아 같은 점(두 번 누르기의 두 번째 누름 등)은 하나로 친다. 서로 다른 점이 셋 미만이면 면이 없어
+    // 만들지 않는다 — 점 하나를 두 번 누르면 보이지 않는 다각형이 생겼다.
+    const pts = this.polygonPoints.filter((p, i, a) => i === 0 || Math.hypot(p.x - a[i - 1].x, p.y - a[i - 1].y) >= 1);
+    const distinct = new Set(pts.map((p) => `${Math.round(p.x)},${Math.round(p.y)}`)).size;
+    if (distinct < 3) { this.cancelPolygonDrawing(); return; }
 
     // 화면 좌표 → 종이 좌표 (HWPUNIT)
     const zoom = this.viewportManager.getZoom();
@@ -1250,14 +1299,16 @@ export class InputHandler {
       y: Math.round(((p.y - minY) / zoom) * 75),
     }));
 
-    // 커서 위치
+    // 그린 자리 아래 문단에 붙인다(못 찾으면 캐럿 문단)
+    const anchorHit = this.shapeAnchorAt(centerX, centerY);
     const cursorPos = this.cursor.getPosition();
-    const sec = cursorPos.sectionIndex;
-    const paraIdx = cursorPos.paragraphIndex;
-    const charOffset = cursorPos.charOffset;
+    const sec = anchorHit?.sectionIndex ?? cursorPos.sectionIndex;
+    const paraIdx = anchorHit?.paragraphIndex ?? cursorPos.paragraphIndex;
+    const charOffset = anchorHit?.charOffset ?? cursorPos.charOffset;
 
     try {
       const result = this.createShapeRecorded({
+        anchorResolved: !!anchorHit,
         sectionIdx: sec,
         paraIdx,
         charOffset,
@@ -1267,6 +1318,7 @@ export class InputHandler {
         vertOffset,
         shapeType: 'polygon',
         polygonPoints: pointsHwp,
+        treatAsChar: false, textWrap: 'InFrontOfText',
       });
       if (result.ok) {
         this.eventBus.emit('document-changed');
@@ -1296,11 +1348,20 @@ export class InputHandler {
       showToast({ message: '머리말·꼬리말·각주 안에는 아직 도형·글상자를 넣을 수 없습니다.', durationMs: 2500 });
       return result;
     }
+    // [doogle] 그린 자리에서 문단을 이미 골랐으면(shapeAnchorAt) 그대로 쓴다.
+    const resolved = params.anchorResolved === true;
+    delete params.anchorResolved;
+    // [doogle] 그린 자리 문단으로 캐럿을 먼저 옮긴다 — 되돌리기가 넣기 전 캐럿 자리(다른 쪽)로 돌아가 화면이 튀지 않게
+    if (resolved) {
+      try {
+        this.cursor.moveTo({ sectionIndex: Number(params.sectionIdx), paragraphIndex: Number(params.paraIdx), charOffset: Number(params.charOffset) || 0 });
+      } catch { /* 그대로 */ }
+    }
     const pos = this.cursor.getPosition();
     // 표 칸·글상자 안 캐럿이면 문단 번호·글자 자리가 그 안의 것이라, 같은 번호의 본문 문단 엉뚱한 글자 자리에
     // 개체 표식이 들어갔다. 엔진 도형 만들기는 본문 문단만 받으므로 그 표·글상자를 지닌 본문 문단 처음에 붙인다
     // (도형 자리는 종이 기준 오프셋이라 그려진 자리는 그대로다).
-    const anchor = pos.parentParaIndex !== undefined
+    const anchor = !resolved && pos.parentParaIndex !== undefined
       ? { ...params, paraIdx: pos.parentParaIndex, charOffset: 0 }
       : params;
     this.executeOperation({
@@ -1309,7 +1370,10 @@ export class InputHandler {
       operation: (wasm: WasmBridge) => {
         result = wasm.createShapeControl(anchor);
         if (!result.ok) throw new Error('도형 만들기 실패');
-        return pos;
+        // [doogle] 만든 도형의 문단 자리를 돌려준다 — 캐럿 자리를 돌려주면 다른 쪽에 그렸을 때 화면이 캐럿 쪽으로 튀었다.
+        return resolved
+          ? { sectionIndex: Number(anchor.sectionIdx), paragraphIndex: result.paraIdx, charOffset: Number(anchor.charOffset) || 0 }
+          : pos;
       },
     });
     return result;
@@ -1495,9 +1559,14 @@ export class InputHandler {
 
     this.hideTextboxPlacementOverlay();
 
-    // 커서 위치에 도형 컨트롤 삽입 (한컴 동작: 커서 위치에 인라인 컨트롤 배치)
+    // [doogle] 그린 자리 아래 문단에 붙인다 — 캐럿 문단에 붙이면 다른 쪽에 그린 도형이 캐럿 쪽에 생겼다.
+    // 못 찾으면(쪽 밖 등) 캐럿 문단.
+    const anchorHit = this.shapeAnchorAt(
+      (drag.startClientX + drag.currentClientX) / 2,
+      (drag.startClientY + drag.currentClientY) / 2,
+    );
     const cursorPos = this.cursor.getPosition();
-    const hit = {
+    const hit = anchorHit ?? {
       sectionIndex: cursorPos.sectionIndex,
       paragraphIndex: cursorPos.paragraphIndex,
       charOffset: cursorPos.charOffset,
@@ -1533,8 +1602,9 @@ export class InputHandler {
     let wHwp = Math.round(wPx * 75);
     let hHwp = Math.round(hPx * 75);
 
-    // 열 폭 초과 시 비례 축소
-    try {
+    // 열 폭 초과 시 비례 축소 — [doogle] 누르기만 했을 때의 기본 크기에만. 끌어 그린 상자는 한컴처럼 끈 그대로 둔다
+    // (예전에는 넓게 끈 상자를 줄이고 가운데로 옮겨, 그린 자리와 다른 곳에 생겼다).
+    if (!drag.isDragging) try {
       const pageDef = this.wasm.getPageDef(sec);
       const colWidth = pageDef.width - pageDef.marginLeft - pageDef.marginRight;
       if (wHwp > colWidth) {
@@ -1571,6 +1641,12 @@ export class InputHandler {
       }
     }
 
+    // [doogle] 글상자는 엔진이 바깥 여백 1mm(283)를 주고 배치가 그만큼 밀린다 — 그린 자리에 생기도록 오프셋에서 뺀다.
+    if (this.shapePlacementType === 'textbox') {
+      horzOffset = Math.max(0, horzOffset - 283);
+      vertOffset = Math.max(0, vertOffset - 283);
+    }
+
     // 직선 방향 결정: 드래그 시작→끝의 X/Y 방향
     let lineFlipX = false;
     let lineFlipY = false;
@@ -1596,7 +1672,9 @@ export class InputHandler {
         shapeType: this.shapePlacementType,
         lineFlipX,
         lineFlipY,
-        ...(isTextbox ? { treatAsChar: false, textWrap: 'InFrontOfText' } : {}),
+        anchorResolved: !!anchorHit,
+        // [doogle] 한컴의 그리기 개체 기본값은 "글 앞으로" — 엔진 기본(어울림)이면 그리자마자 본문 글이 밀렸다.
+        treatAsChar: false, textWrap: 'InFrontOfText',
       });
       // [doogle] 한컴처럼 글상자는 그리자마자 그 안에 캐럿을 둔다 — 개체 선택으로 두면 바로 친 글자가
       // 글상자가 아니라 본문의 원래 캐럿 자리(대개 화면 밖)에 들어갔다.

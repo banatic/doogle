@@ -326,38 +326,8 @@ export function onClick(this: any, e: MouseEvent): void {
     if (target.closest('#menu-bar') || target.closest('#icon-toolbar') || target.closest('#style-bar')) return;
     e.preventDefault();
 
-    const sc = this.container.querySelector('#scroll-content');
-    if (!sc) return;
-    const zoom = this.viewportManager.getZoom();
-    const cr = sc.getBoundingClientRect();
-    const cx = e.clientX - cr.left;
-    const cy = e.clientY - cr.top;
-    const pi = this.virtualScroll.getPageAtPoint(cx, cy);
-    const po = this.virtualScroll.getPageOffset(pi);
-    const pw = this.virtualScroll.getPageWidth(pi);
-    const pl = this.virtualScroll.getPageLeftResolved(pi, sc.clientWidth);
-    const pageX = (cx - pl) / zoom;
-    const pageY = (cy - po) / zoom;
-
-    const cp = _connector.findNearestConnectionPoint.call(this, pi, pageX, pageY, 15,
-      this.connectorStartRef ? { sec: this.connectorStartRef.sec, ppi: this.connectorStartRef.ppi, ci: this.connectorStartRef.ci } : undefined);
-
     this.textarea.focus();
-    if (!this.connectorStartRef) {
-      // 시작점 클릭
-      if (cp) {
-        this.connectorStartRef = { sec: cp.sec, ppi: cp.ppi, ci: cp.ci, index: cp.index, x: cp.x, y: cp.y, pageIdx: pi };
-      }
-    } else {
-      // 끝점 클릭 → 연결선 생성
-      if (cp) {
-        _connector.finishConnectorDrawing.call(this,
-          { ...this.connectorStartRef, instanceId: 0 } as any,
-          { ...cp, instanceId: 0 } as any,
-          this.connectorType);
-      }
-      _connector.exitConnectorDrawingMode.call(this);
-    }
+    _connector.connectorPointerDown.call(this, e);
     return;
   }
 
@@ -366,6 +336,8 @@ export function onClick(this: any, e: MouseEvent): void {
     const target = e.target as HTMLElement;
     if (target.closest('#menu-bar') || target.closest('#icon-toolbar') || target.closest('#style-bar')) return;
     e.preventDefault();
+    // [doogle] 두 번 누르기의 두 번째 누름은 점을 더하지 않는다(끝내기는 dblclick 이 한다) — 끝점이 두 번 들어갔다.
+    if (e.detail >= 2) return;
     // 시작점 근접 체크 (2mm ≈ 7.6px at 96dpi)
     if (this.polygonPoints.length >= 3) {
       const first = this.polygonPoints[0];
@@ -392,6 +364,8 @@ export function onClick(this: any, e: MouseEvent): void {
       currentClientX: e.clientX, currentClientY: e.clientY,
       isDragging: false,
     };
+    // [doogle] 끄는 도중 Esc 가 입력 처리기에 닿게 한다(preventDefault 로 초점이 옮겨지지 않는다)
+    this.textarea?.focus({ preventScroll: true });
     this.showImagePlacementOverlay(e.clientX, e.clientY, e.clientX, e.clientY);
     document.addEventListener('mouseup', this.onMouseUpBound, { once: true });
     return;
@@ -407,6 +381,8 @@ export function onClick(this: any, e: MouseEvent): void {
       currentClientX: e.clientX, currentClientY: e.clientY,
       isDragging: false,
     };
+    // [doogle] 끄는 도중 Esc 가 입력 처리기에 닿게 한다(preventDefault 로 초점이 옮겨지지 않는다)
+    this.textarea?.focus({ preventScroll: true });
     this.showTextboxPlacementOverlay(e.clientX, e.clientY, e.clientX, e.clientY);
     document.addEventListener('mouseup', this.onMouseUpBound, { once: true });
     return;

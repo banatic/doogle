@@ -570,7 +570,8 @@ export const insertCommands: CommandDef[] = [
       const ih = services.getInputHandler();
       if (!ih) return;
       const ref = ih.getSelectedPictureRef();
-      if (!ref || ref.type !== 'shape') return;
+      // [doogle] 직선·연결선·묶음도 Control::Shape 라 엔진 순서 바꾸기가 받는다 — 예전에는 조용히 무시했다
+      if (!ref || !(ref.type === 'shape' || ref.type === 'line' || ref.type === 'group')) return;
       changeZOrder(ih, ref, 'front');
     },
   },
@@ -582,7 +583,8 @@ export const insertCommands: CommandDef[] = [
       const ih = services.getInputHandler();
       if (!ih) return;
       const ref = ih.getSelectedPictureRef();
-      if (!ref || ref.type !== 'shape') return;
+      // [doogle] 직선·연결선·묶음도 Control::Shape 라 엔진 순서 바꾸기가 받는다 — 예전에는 조용히 무시했다
+      if (!ref || !(ref.type === 'shape' || ref.type === 'line' || ref.type === 'group')) return;
       changeZOrder(ih, ref, 'forward');
     },
   },
@@ -594,7 +596,8 @@ export const insertCommands: CommandDef[] = [
       const ih = services.getInputHandler();
       if (!ih) return;
       const ref = ih.getSelectedPictureRef();
-      if (!ref || ref.type !== 'shape') return;
+      // [doogle] 직선·연결선·묶음도 Control::Shape 라 엔진 순서 바꾸기가 받는다 — 예전에는 조용히 무시했다
+      if (!ref || !(ref.type === 'shape' || ref.type === 'line' || ref.type === 'group')) return;
       changeZOrder(ih, ref, 'backward');
     },
   },
@@ -606,7 +609,8 @@ export const insertCommands: CommandDef[] = [
       const ih = services.getInputHandler();
       if (!ih) return;
       const ref = ih.getSelectedPictureRef();
-      if (!ref || ref.type !== 'shape') return;
+      // [doogle] 직선·연결선·묶음도 Control::Shape 라 엔진 순서 바꾸기가 받는다 — 예전에는 조용히 무시했다
+      if (!ref || !(ref.type === 'shape' || ref.type === 'line' || ref.type === 'group')) return;
       changeZOrder(ih, ref, 'back');
     },
   },
@@ -863,7 +867,12 @@ function applyRotationDelta(services: import('../types').CommandServices, delta:
   const ih = services.getInputHandler();
   if (!ih) return;
   const ref = ih.getSelectedPictureRef();
-  if (!ref || ref.type === 'equation' || ref.type === 'group' || ref.type === 'line') return;
+  if (!ref || ref.type === 'equation') return;
+  // [doogle] 묶음은 엔진이 회전·대칭 속성을 다루지 않는다 — 조용히 무시하지 말고 알린다. 직선·연결선은 된다.
+  if (ref.type === 'group') {
+    showToast({ message: '묶은 개체는 아직 돌리거나 뒤집을 수 없습니다. 묶기를 풀고 하세요.', durationMs: 3000 });
+    return;
+  }
   const props = getProps(services, ref);
   if (props.sizeProtect) return;
   const cur = ((props.rotationAngle as number) ?? 0);
@@ -883,7 +892,12 @@ function toggleFlip(services: import('../types').CommandServices, key: 'horzFlip
   const ih = services.getInputHandler();
   if (!ih) return;
   const ref = ih.getSelectedPictureRef();
-  if (!ref || ref.type === 'equation' || ref.type === 'group' || ref.type === 'line') return;
+  if (!ref || ref.type === 'equation') return;
+  // [doogle] 묶음은 엔진이 회전·대칭 속성을 다루지 않는다 — 조용히 무시하지 말고 알린다. 직선·연결선은 된다.
+  if (ref.type === 'group') {
+    showToast({ message: '묶은 개체는 아직 돌리거나 뒤집을 수 없습니다. 묶기를 풀고 하세요.', durationMs: 3000 });
+    return;
+  }
   const props = getProps(services, ref);
   if (props.sizeProtect) return;
   const cur = !!props[key];

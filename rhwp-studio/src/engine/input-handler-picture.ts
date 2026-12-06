@@ -230,6 +230,30 @@ export function promptAssignPictureImage(this: any, ref: PictureObjectRef): void
   input.click();
 }
 
+/**
+ * [doogle] 개체 상자 맞히기 — 돌린 개체는 점을 개체 가운데 기준으로 거꾸로 돌려 회전 전 상자와 견준다. 쪽 배치 정보는
+ * 회전 전 상자를 주므로, 예전에는 90° 돌린 도형의 보이는 부분 중 원래 상자 밖을 눌러도 골라지지 않았다.
+ */
+function pointInControlBox(this: any, ctrl: any, x: number, y: number): boolean {
+  if (x >= ctrl.x && x <= ctrl.x + ctrl.w && y >= ctrl.y && y <= ctrl.y + ctrl.h) return true;
+  if ((ctrl.type !== 'shape' && ctrl.type !== 'image') || ctrl.cellPath || ctrl.headerFooter || ctrl.noteRef) return false;
+  const cx = ctrl.x + ctrl.w / 2, cy = ctrl.y + ctrl.h / 2;
+  if (Math.hypot(x - cx, y - cy) > Math.hypot(ctrl.w, ctrl.h) / 2) return false; // 어느 각도로 돌려도 닿지 않는다
+  let deg = 0;
+  try {
+    const props = ctrl.type === 'image'
+      ? this.wasm.getPictureProperties(ctrl.secIdx, ctrl.paraIdx, ctrl.controlIdx)
+      : this.wasm.getShapeProperties(ctrl.secIdx, ctrl.paraIdx, ctrl.controlIdx);
+    deg = Number(props?.rotationAngle ?? 0) || 0;
+  } catch { return false; }
+  if (deg % 360 === 0) return false;
+  const rad = -deg * Math.PI / 180;
+  const dx = x - cx, dy = y - cy;
+  const rx = cx + dx * Math.cos(rad) - dy * Math.sin(rad);
+  const ry = cy + dx * Math.sin(rad) + dy * Math.cos(rad);
+  return rx >= ctrl.x && rx <= ctrl.x + ctrl.w && ry >= ctrl.y && ry <= ctrl.y + ctrl.h;
+}
+
 export function findPictureAtClick(this: any,
   pageIdx: number, pageX: number, pageY: number,
 ): PictureObjectRef | null {
@@ -255,8 +279,7 @@ export function findPictureAtClick(this: any,
       const nestedPictures: any[] = [];
       for (const ctrl of layout.controls) {
         if (ctrl.secIdx === undefined || ctrl.wrap === 'behindText' || isMasterPageDecoration(ctrl)) continue;
-        const inBox = pageX >= ctrl.x && pageX <= ctrl.x + ctrl.w &&
-          pageY >= ctrl.y && pageY <= ctrl.y + ctrl.h;
+        const inBox = pointInControlBox.call(this, ctrl, pageX, pageY);
         if (!inBox) continue;
         if (ctrl.type === 'shape') hitShapes.push(ctrl);
         else if ((ctrl.type === 'image' || ctrl.type === 'equation') && ctrl.cellPath) nestedPictures.push(ctrl);
@@ -301,8 +324,7 @@ export function findPictureAtClick(this: any,
         hit = isLineControlHit(ctrl, pageX, pageY);
       } else {
         // bbox 히트 판정
-        hit = pageX >= ctrl.x && pageX <= ctrl.x + ctrl.w &&
-          pageY >= ctrl.y && pageY <= ctrl.y + ctrl.h;
+        hit = pointInControlBox.call(this, ctrl, pageX, pageY);
       }
 
       if (hit && (topHit === null || isAboveControl(ctrl, topHit))) {

@@ -698,6 +698,11 @@ export function finishImagePlacement(this: any, e: MouseEvent): void {
   // WASM 호출 — 스냅샷으로 기록 (Undo 지원, pasteImage 경로와 동일 패턴)
   try {
     let insertFailedMsg: string | null = null;
+    let inserted: { paraIdx: number; controlIdx: number } | null = null;
+    // [doogle] 본문이면 누른 자리로 캐럿을 먼저 옮긴다 — 되돌리기가 다른 쪽의 옛 캐럿으로 돌아가 화면이 튀지 않게
+    if (!inCell && !inTextBox) {
+      try { this.cursor.moveTo({ sectionIndex: sec, paragraphIndex: paraIdx, charOffset }); } catch { /* 그대로 */ }
+    }
     this.executeOperation({ kind: 'snapshot', operationType: 'insertPicture', operation: (wasm: WasmBridge) => {
       const result = wasm.insertPicture(
         sec, paraIdx, charOffset, cellPathJson, imgData.data,
@@ -708,9 +713,27 @@ export function finishImagePlacement(this: any, e: MouseEvent): void {
       if (!result.ok) {
         insertFailedMsg = (result as any).error || '삽입 위치 또는 이미지 정보를 확인할 수 없습니다.';
         console.warn('[InputHandler] 그림 삽입 실패:', result);
+        return this.cursor.getPosition();
+      }
+      // [doogle] 본문에 넣었으면 넣은 문단 자리를 돌려준다 — 옛 캐럿 자리를 돌려주면 다른 쪽에 넣었을 때
+      // 화면이 캐럿 쪽으로 튀어 그림이 사라진 것처럼 보였다.
+      if (!inCell && !inTextBox) {
+        inserted = { paraIdx: result.paraIdx ?? paraIdx, controlIdx: result.controlIdx };
+        return { sectionIndex: sec, paragraphIndex: inserted.paraIdx, charOffset }; // 누른 글자 자리 — 문단 처음이면 긴 문단에서 화면이 위로 튄다
       }
       return this.cursor.getPosition();
     }});
+    // [doogle] 한컴처럼 넣은 그림을 바로 고른다(손잡이 표시) — 예전에는 캐럿이 원래 자리에 남았다.
+    if (inserted && !insertFailedMsg) {
+      const ins = inserted as { paraIdx: number; controlIdx: number };
+      try {
+        this.cursor.enterPictureObjectSelectionDirect(sec, ins.paraIdx, ins.controlIdx, 'image');
+        this.caret.hide();
+        this.selectionRenderer.clear();
+        this.renderPictureObjectSelection();
+        this.eventBus.emit('picture-object-selection-changed', true);
+      } catch { /* 고르기 실패 — 넣기는 된 상태 */ }
+    }
     if (insertFailedMsg) {
       showToast({
         message: `그림 삽입에 실패했습니다.\n${insertFailedMsg}`,

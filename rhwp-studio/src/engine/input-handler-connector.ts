@@ -188,16 +188,17 @@ export function finishConnectorDrawing(
   startPt: ConnectionPoint,
   endPt: ConnectionPoint,
   connectorType: string,
+  pageIdx?: number,
 ): void {
   removeConnectorPreview.call(this);
   removeConnectionPointOverlay.call(this);
 
   // SHAPE_COMPONENT inst_id 조회 (= SubjectID, 변환 불필요)
-  try {
+  if (startPt.ppi >= 0) try {
     const startProps = this.wasm.getShapeProperties(startPt.sec, startPt.ppi, startPt.ci);
     startPt.instanceId = startProps.scInstId ?? startProps.instanceId ?? 0;
   } catch { /* ignore */ }
-  try {
+  if (endPt.ppi >= 0) try {
     const endProps = this.wasm.getShapeProperties(endPt.sec, endPt.ppi, endPt.ci);
     endPt.instanceId = endProps.scInstId ?? endProps.instanceId ?? 0;
   } catch { /* ignore */ }
@@ -215,15 +216,33 @@ export function finishConnectorDrawing(
   const lineFlipX = startPt.x > endPt.x;
   const lineFlipY = startPt.y > endPt.y;
 
-  // 커서 위치에서 sec/para/charOffset
+  // [doogle] 붙일 문단 — 이어진 시작 개체의 문단, 자유 시작점이면 그 쪽 그 자리 아래 문단. 예전에는 캐럿 문단이라
+  // 캐럿과 다른 쪽에 그린 연결선이 캐럿 쪽에 생겼다. 둘 다 못 찾으면 캐럿 문단.
   const pos = this.cursor.getPosition();
-  const sec = pos.sectionIndex;
-  const paraIdx = pos.paragraphIndex;
-  const charOffset = pos.charOffset;
+  let anchor: { sec: number; para: number; off: number } | null = null;
+  if (startPt.ppi >= 0 && startPt.sec >= 0) {
+    // 그 문단 끝에 붙인다 — 맨 앞에 넣으면 같은 문단 개체들의 번호가 밀린다
+    let end = 0;
+    try { end = this.wasm.getParagraphLength(startPt.sec, startPt.ppi); } catch { /* 0 */ }
+    anchor = { sec: startPt.sec, para: startPt.ppi, off: end };
+  } else if (typeof pageIdx === 'number') {
+    try {
+      const ht = this.wasm.hitTest(pageIdx, startPt.x, startPt.y);
+      if (ht && ht.sectionIndex !== undefined) {
+        anchor = ht.parentParaIndex !== undefined
+          ? { sec: ht.sectionIndex, para: ht.parentParaIndex, off: 0 }
+          : { sec: ht.sectionIndex, para: ht.paragraphIndex, off: ht.charOffset ?? 0 };
+      }
+    } catch { /* 캐럿 문단 */ }
+  }
+  const sec = anchor?.sec ?? pos.sectionIndex;
+  const paraIdx = anchor?.para ?? pos.paragraphIndex;
+  const charOffset = anchor?.off ?? pos.charOffset;
 
   try {
     // [doogle] 되돌리기 기록에 남긴다(InputHandler.createShapeRecorded)
     const result = this.createShapeRecorded({
+      anchorResolved: anchor !== null,
       sectionIdx: sec,
       paraIdx,
       charOffset,
@@ -232,6 +251,7 @@ export function finishConnectorDrawing(
       horzOffset,
       vertOffset,
       shapeType: connectorType,
+      treatAsChar: false, textWrap: 'InFrontOfText',
       lineFlipX,
       lineFlipY,
       // 연결선 전용 필드
@@ -260,4 +280,63 @@ export function exitConnectorDrawingMode(this: any): void {
   removeConnectorPreview.call(this);
   removeConnectionPointOverlay.call(this);
   this.container.style.cursor = '';
+}
+
+/** 화면 점 → 쪽 번호와 그 쪽 기준 좌표(page px). `pageIdx` 를 주면 그 쪽 기준으로 잰다. */
+function clientToPage(this: any, clientX: number, clientY: number, pageIdx?: number): { pi: number; x: number; y: number } | null {
+  const sc = this.container.querySelector('#scroll-content');
+  if (!sc) return null;
+  const zoom = this.viewportManager.getZoom();
+  const cr = sc.getBoundingClientRect();
+  const cx = clientX - cr.left;
+  const cy = clientY - cr.top;
+  const pi = pageIdx ?? this.virtualScroll.getPageAtPoint(cx, cy);
+  const po = this.virtualScroll.getPageOffset(pi);
+  const pl = this.virtualScroll.getPageLeftResolved(pi, sc.clientWidth);
+  return { pi, x: (cx - pl) / zoom, y: (cy - po) / zoom };
+}
+
+/** 연결점이 없는 자유 끝점 (SubjectID 0 = 이어지지 않음) */
+function freePoint(x: number, y: number): ConnectionPoint {
+  return { x, y, index: 0, sec: -1, ppi: -1, ci: -1, instanceId: 0 };
+}
+
+/**
+ * [doogle] 연결선 모드의 마우스 누름. 한컴처럼 **끌어서** 그린다 — 누른 자리에서 놓은 자리까지. 누르기·누르기(두 번
+ * 눌러 잇기)도 그대로 된다. 연결점이 가까우면 그 점에 붙이고, 없으면 자유 끝점이다. 예전에는 누르기 두 번만 됐고,
+ * 시작·끝을 연결점에서 못 찾으면 아무것도 안 만든 채 모드만 남거나 끝났다.
+ */
+export function connectorPointerDown(this: any, e: MouseEvent): void {
+  if (!this.connectorStartRef) {
+    const p = clientToPage.call(this, e.clientX, e.clientY);
+    if (!p) return;
+    const cp = findNearestConnectionPoint.call(this, p.pi, p.x, p.y, 15);
+    const start = cp ?? freePoint(p.x, p.y);
+    this.connectorStartRef = { sec: start.sec, ppi: start.ppi, ci: start.ci, index: start.index, x: start.x, y: start.y, pageIdx: p.pi };
+    const downX = e.clientX, downY = e.clientY;
+    const onUp = (ev: MouseEvent) => {
+      if (!this.connectorDrawingMode || !this.connectorStartRef) return;
+      if (Math.hypot(ev.clientX - downX, ev.clientY - downY) < 4) return; // 누르기만 — 두 번째 누름을 기다린다
+      completeConnectorAt.call(this, ev.clientX, ev.clientY);
+    };
+    document.addEventListener('mouseup', onUp, { once: true });
+    return;
+  }
+  completeConnectorAt.call(this, e.clientX, e.clientY);
+}
+
+function completeConnectorAt(this: any, clientX: number, clientY: number): void {
+  const ref = this.connectorStartRef;
+  if (!ref) return;
+  const pageIdx: number = ref.pageIdx;
+  const p = clientToPage.call(this, clientX, clientY, pageIdx);
+  if (p) {
+    const cp = findNearestConnectionPoint.call(this, pageIdx, p.x, p.y, 15,
+      ref.ppi >= 0 ? { sec: ref.sec, ppi: ref.ppi, ci: ref.ci } : undefined);
+    const end = cp ?? freePoint(p.x, p.y);
+    if (Math.hypot(end.x - ref.x, end.y - ref.y) >= 1) {
+      finishConnectorDrawing.call(this, { ...ref, instanceId: 0 } as ConnectionPoint, { ...end, instanceId: 0 }, this.connectorType, pageIdx);
+    }
+  }
+  exitConnectorDrawingMode.call(this);
 }
