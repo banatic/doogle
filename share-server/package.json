@@ -1,0 +1,21 @@
+{
+  "name": "doogle-share-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "두글 공유 편집 서버 — 편집 연산에 전체 순서를 매겨 모든 참가자에게 같은 순서로 내려준다",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/src/index.js",
+    "test": "tsc -p tsconfig.json && node --test --test-concurrency=1 --test-timeout=60000 dist/test/server.test.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "typescript": "^5.7.0"
+  }
+}

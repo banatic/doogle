@@ -1,0 +1,44 @@
+# 두글 배포용 sshd — 공개키 전용, PQ 하이브리드 키 교환만.
+Port 2222
+ListenAddress 0.0.0.0
+PidFile /run/sshd.pid
+
+HostKey /etc/ssh/hostkeys/ssh_host_ed25519_key
+HostKeyAlgorithms ssh-ed25519
+
+# 고전(비양자내성) 키 교환으로 떨어지지 않는다 — 이 둘을 모르는 클라이언트는 접속 불가.
+KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com
+MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com
+PubkeyAcceptedAlgorithms ssh-ed25519,sk-ssh-ed25519@openssh.com
+
+PermitRootLogin no
+AllowUsers deploy
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+# 마운트한 키 파일을 entrypoint 가 root 소유로 복사해 둔 곳
+AuthorizedKeysFile /run/ssh-auth/%u
+StrictModes yes
+
+MaxAuthTries 3
+MaxSessions 4
+LoginGraceTime 20
+MaxStartups 4:50:10
+PerSourcePenalties yes
+ClientAliveInterval 60
+ClientAliveCountMax 3
+
+AllowTcpForwarding no
+AllowStreamLocalForwarding no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no
+GatewayPorts no
+PermitUserEnvironment no
+PermitUserRC no
+DisableForwarding yes
+
+LogLevel VERBOSE

@@ -375,6 +375,13 @@ export const RIBBON_TABS: RibbonTab[] = [
     groups: [
       // (AI 변경 검토 묶음은 없앴다 — 편집은 곧바로 적용되고, 되돌리기는 사이드바의 문서 갈래가 맡는다)
       {
+        id: 'share', caption: '함께 쓰기', priority: 9,
+        items: [
+          cmd('file:share', '공유', 'link', 'lg', { iconColor: 'var(--dg-accent)' }),
+          cmd('file:share-join', '링크로 열기', 'link', 'sm'),
+        ],
+      },
+      {
         id: 'compare', caption: '비교·이력', priority: 8,
         items: [
           cmd('edit:compare-documents', '문서 비교', 'compare', 'lg', { iconColor: 'var(--dg-accent)' }),

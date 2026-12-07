@@ -2315,7 +2315,37 @@ ${err instanceof Error ? err.message : String(err)}`, durationMs: 5000 });
 
   /** 특수 키 처리 (Backspace, Enter, 화살표, Ctrl+Z/Y) */
   private onKeyDown(e: KeyboardEvent): void {
+    if (this.sharedViewOnly && !InputHandler.isViewOnlyKey(e)) {
+      // [doogle 공유] 보기 전용 링크 — 고치는 키는 먹지 않는다(이동·선택·복사·찾기만)
+      e.preventDefault();
+      return;
+    }
     _keyboard.onKeyDown.call(this, e);
+  }
+
+  /** [doogle 공유] 보기 전용 링크로 들어왔다 — 글 입력(한글 조합 포함)과 고치는 키를 막는다 */
+  private sharedViewOnly = false;
+  setSharedViewOnly(on: boolean): void {
+    this.sharedViewOnly = on;
+    const el = this.textarea as unknown as HTMLElement;
+    if (el instanceof HTMLTextAreaElement) el.readOnly = on;
+    else if (el) {
+      if (on) {
+        this.sharedEditableBefore ??= el.contentEditable;
+        el.contentEditable = 'false';
+      } else if (this.sharedEditableBefore !== null) {
+        el.contentEditable = this.sharedEditableBefore;
+        this.sharedEditableBefore = null;
+      }
+    }
+  }
+  private sharedEditableBefore: string | null = null;
+
+  private static isViewOnlyKey(e: KeyboardEvent): boolean {
+    const nav = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown', 'Escape', 'Shift', 'Control', 'Alt', 'Meta', 'F11'];
+    if (nav.includes(e.key)) return true;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && ['c', 'a', 'f', 'C', 'A', 'F'].includes(e.key)) return true;
+    return false;
   }
 
   /**
@@ -5348,6 +5378,61 @@ ${err instanceof Error ? err.message : String(err)}`, durationMs: 5000 });
   /** 편집 완료 후 렌더링 갱신 */
   triggerAfterEdit(): void {
     this.afterEdit();
+  }
+
+  // ─── [doogle 공유] 동시 편집 연결 지점 (src/share/) ──────────────────
+
+  /** 지금 남의 편집을 적용하면 안 되는가 — 한글 조합 중이거나 끌고 있으면 끝날 때까지 미룬다 */
+  isBusyForSharedEdit(): boolean {
+    return this.isComposing || this.isDragging || this.isResizeDragging || this.isMoveDragging
+      || this.imagePlacementDrag !== null || this.textboxPlacementDrag !== null;
+  }
+
+  /** 남의 편집 동안 따라 옮길 내 캐럿·선택 기준점의 사본 */
+  captureSharedEditPositions(): { pos: DocumentPosition; anchor: DocumentPosition | null; body: boolean } {
+    const body = !this.cursor.isInHeaderFooter() && !this.cursor.isInFootnote();
+    return { pos: { ...this.cursor.getPosition() }, anchor: this.cursor.getAnchorForSharedEdit(), body };
+  }
+
+  /** [doogle 공유] 다른 참여자 캐럿을 그릴 자리 — 내 캐럿과 같은 좌표계(#scroll-content) */
+  remoteCursorHost(): { scrollContent(): HTMLElement | null; zoom(): number; pageOffset(i: number): number; pageLeft(i: number): number } {
+    const sc = () => this.container.querySelector<HTMLElement>('#scroll-content');
+    return {
+      scrollContent: sc,
+      zoom: () => this.viewportManager.getZoom(),
+      pageOffset: (i) => this.virtualScroll.getPageOffset(i),
+      pageLeft: (i) => this.virtualScroll.getPageLeftResolved(i, sc()?.clientWidth ?? 0),
+    };
+  }
+
+  /** 남의 편집을 적용하기 직전 — 미뤄 둔 쪽 나눔을 마무리해 엔진 상태를 확정한다 */
+  beforeSharedRemoteEdit(): void {
+    this.flushDeferredPaginationIfNeeded('shared-remote', false);
+  }
+
+  /**
+   * 남의 편집이 문서를 바꿨다. 실행 취소 기록은 비운다 — 기록의 위치·스냅샷이 남의 편집 전 문서를
+   * 가리켜, 되돌리면 남의 편집까지 지우거나 엉뚱한 곳을 고친다.
+   * 화면은 다시 그리되 내 화면을 캐럿 쪽으로 끌고 가지 않는다.
+   */
+  afterSharedRemoteEdit(
+    tracked: { pos: DocumentPosition; anchor: DocumentPosition | null; body: boolean },
+    clamp: (pos: DocumentPosition) => void,
+  ): void {
+    this.history.clear(this.wasm);
+    try { this.wasm.flushDeferredPagination(); } catch { /* 미룬 것이 없다 */ }
+    this.deferredPaginationPending = false;
+    try {
+      if (tracked.body) {
+        clamp(tracked.pos);
+        if (tracked.anchor) clamp(tracked.anchor);
+      }
+      this.cursor.restoreForSharedEdit(tracked.pos, tracked.anchor);
+    } catch {
+      try { this.cursor.restoreForSharedEdit({ sectionIndex: 0, paragraphIndex: 0, charOffset: 0 }, null); } catch { /* 빈 문서 */ }
+    }
+    this.suppressCaretReveal = true;
+    try { this.afterEdit(false); } finally { this.suppressCaretReveal = false; }
   }
 
   exitPictureObjectSelectionAndAfterEdit(): void {

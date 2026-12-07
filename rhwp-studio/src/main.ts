@@ -44,6 +44,7 @@ import type { EditorContext, CommandServices, EditorEditMode } from '@/command/t
 import { defaultShortcuts, matchShortcut } from '@/command/shortcut-map';
 import { handleDocumentSelectAllShortcut, isTextEditingTarget } from '@/command/document-shortcut-guard';
 import { confirmSaveBeforeReplacingDocument, fileCommands } from '@/command/commands/file';
+import { configureShare, joinShareFromLocation, shareCommands, type ShareDocumentHandle } from '@/share/share-integration';
 import { editCommands } from '@/command/commands/edit';
 import { syncClipMenu, syncTextMarkMenu, syncToolboxMenu, viewCommands } from '@/command/commands/view';
 import { formatCommands } from '@/command/commands/format';
@@ -475,6 +476,8 @@ registry.registerAll(insertCommands);
 registry.registerAll(tableCommands);
 registry.registerAll(pageCommands);
 registry.registerAll(toolCommands);
+// [doogle 공유] 공유하기·공유 링크로 열기 — 문서를 서버로 보내는 길이라 embed 에서는 감춘다
+if (chromeMode !== 'embed') registry.registerAll(shareCommands);
 
 /**
  * embed 프로파일의 메뉴·도구막대 정리 — index.html은 그대로 두고 부트 시 런타임에
@@ -1032,6 +1035,8 @@ async function initialize(): Promise<void> {
     // 시작 진입점은 순서를 지켜야 한다 — ?url= 로드와 자동저장 복구가 문서를 열 기회를
     // 먼저 갖고, 아무도 열지 않았을 때만 빈 문서를 연다.
     void (async () => {
+      // [doogle 공유] 공유 서버가 준 웹 편집기(/s/<id>#t=…)면 그 문서로 바로 들어간다
+      if (chromeMode !== 'embed' && await joinShareFromLocation()) return;
       await loadFromUrlParam();
       // embed 프로파일: 자동저장 복구 다이얼로그의 드래프트 복원도 호스트가 감지할 수
       // 없는 문서 교체 경로이므로 띄우지 않는다 (드래프트 기록 자체는 유지).
@@ -2142,6 +2147,50 @@ async function reloadBlockedDocumentInPlace(): Promise<void> {
   // 띠의 단추를 눌러 초점이 띠에 있다 — 편집기로 돌려줘야 이어지는 타자·Ctrl+S 가 편집기에 닿는다
   inputHandler?.focus();
 }
+
+// ─── [doogle 공유] 공유 기능에 "지금 문서" 를 알려 준다 (src/share/share-integration.ts) ───
+
+/** 남이 문서를 통째로 바꾼 뒤 화면을 다시 준비한다 — 엔진 문서는 이미 갈렸다 */
+async function refreshViewAfterSharedReload(session: DocSession | null): Promise<void> {
+  if (!docHub || docHub.focused === session) {
+    await initializeDocument(wasm.getDocumentInfo(), wasm.fileName, { suppressDialogs: true, suppressLocalFontPrompt: true });
+  } else {
+    await session?.engine.canvasView.loadDocument();
+  }
+}
+
+function shareHandleForCurrent(): ShareDocumentHandle | null {
+  const session = docHub?.focused ?? null;
+  const bridge = session?.wasm ?? wasm;
+  const editor = session?.engine.inputHandler ?? inputHandler;
+  if (!editor || (session && !session.ready)) return null;
+  const bus = session?.eventBus ?? eventBus;
+  return {
+    key: session ?? bridge,
+    wasm: bridge,
+    editor,
+    fileName: bridge.fileName,
+    format: bridge.getSourceFormat(),
+    reload(bytes) {
+      bridge.loadDocument(bytes, bridge.fileName);
+      void refreshViewAfterSharedReload(session).catch((error) => console.warn('[share] 화면 다시 준비 실패', error));
+    },
+    onRelease(fn) {
+      let done = false;
+      const once = () => { if (!done) { done = true; off(); fn(); } };
+      const off = bus.on('document-swapped', once);
+      session?.disposers.push(once);
+    },
+  };
+}
+
+configureShare({
+  current: shareHandleForCurrent,
+  async openBytes(bytes, fileName) {
+    await loadBytes(bytes, fileName, null, performance.now(), { skipRecent: true, suppressDialogs: true });
+    return shareHandleForCurrent();
+  },
+});
 
 const RECENT_SUBMENU_COLLAPSED_LIMIT = 8;
 let recentSubmenuExpanded = false;

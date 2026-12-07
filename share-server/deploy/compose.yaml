@@ -1,0 +1,75 @@
+# 두글 공유 서버 + 배포용 PQ sshd — 시놀로지 DS220+ (DSM 7.4, Container Manager)
+#
+# NAS 배치(프로젝트 디렉터리 = /volume1/docker/doogle-share):
+#   compose.yaml          ← 이 파일(deploy.ps1 / bootstrap.sh 가 src/deploy/ 에서 복사)
+#   .env                  ← PUBLIC_BASE_URL 등(비밀 없음)
+#   src/                  ← share-server 빌드 컨텍스트(web/ 포함)
+#   data/                 ← 공유 문서·연산 로그(share-server /data)
+#   sshd/hostkeys/        ← sshd ed25519 호스트 키(재생성되지 않게 보존)
+#   sshd/authorized_keys  ← deploy 공개키(읽기 전용 마운트)
+name: doogle-share
+
+services:
+  share-server:
+    build:
+      context: ./src
+    image: doogle-share-server:latest
+    restart: unless-stopped
+    # NAS 의 deploy 사용자(uid 1034, users 100)로 — data/ 를 deploy 가 그대로 읽고 백업할 수 있다.
+    user: "${SHARE_UID:-1034}:${SHARE_GID:-100}"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?PUBLIC_BASE_URL 을 .env 에 적을 것(예 https://doogle.example.synology.me)}
+      # DSM 리버스 프록시(nginx)는 호스트에서 docker-proxy 를 거쳐 들어온다 — 브리지 게이트웨이(172.16/12)를 믿는다.
+      TRUST_PROXY: ${TRUST_PROXY:-127.0.0.1,172.16.0.0/12}
+      SHARE_TTL_DAYS: ${SHARE_TTL_DAYS:-30}
+      MAX_DOC_BYTES: ${MAX_DOC_BYTES:-52428800}
+      MAX_OP_BYTES: ${MAX_OP_BYTES:-67108864}
+      CSP_CONNECT_EXTRA: ${CSP_CONNECT_EXTRA:-}
+    volumes:
+      - ./data:/data
+    ports:
+      # 바깥에는 열지 않는다 — DSM 리버스 프록시(HTTPS 443)만 여기로 넘긴다.
+      - "127.0.0.1:8787:8787"
+    mem_limit: 1g
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  sshd:
+    build:
+      context: ./src/deploy/sshd
+      args:
+        DOCKER_SOCK_GID: ${DOCKER_SOCK_GID:-0}
+        DEPLOY_UID: ${SHARE_UID:-1034}
+        DEPLOY_GID: ${SHARE_GID:-100}
+    image: doogle-deploy-sshd:latest
+    restart: unless-stopped
+    # 호스트 네트워크: 도커의 포트 게시(DNAT)는 DSM 방화벽을 비껴가지만 호스트 포트는 방화벽을 탄다.
+    network_mode: host
+    read_only: true
+    tmpfs:
+      - /run:mode=0755,size=8m
+      - /tmp:size=256m
+      - /home/deploy:mode=0755,size=256m
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      # sshd 가 이 출처에서 온 deploy 만 받는다(방화벽과 별도로 한 겹 더).
+      SSHD_ALLOW_FROM: ${SSHD_ALLOW_FROM:-192.168.0.0/24,100.64.0.0/10}
+    volumes:
+      - ./sshd/hostkeys:/etc/ssh/hostkeys
+      - ./sshd/authorized_keys:/config/authorized_keys:ro
+      # 주의: 도커 소켓 = NAS root 권한. 키 전용 + PQ KEX + LAN/Tailscale 출처 제한으로 막는다(README 참고).
+      - /var/run/docker.sock:/var/run/docker.sock
+      # 컨테이너 안에서도 같은 경로로 — docker compose 의 상대 경로가 호스트에서 그대로 맞는다.
+      - /volume1/docker/doogle-share:/volume1/docker/doogle-share
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }

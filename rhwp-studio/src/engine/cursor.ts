@@ -305,6 +305,19 @@ export class CursorState {
       : { start: focus, end: { ...this.hfAnchor }, previewPage: this._hfPreviewPage };
   }
 
+  /** [doogle 공유] 선택 기준점 사본(없으면 null) — 남의 편집 동안 따라 옮긴다 */
+  getAnchorForSharedEdit(): DocumentPosition | null {
+    return this.anchor ? { ...this.anchor } : null;
+  }
+
+  /** [doogle 공유] 남의 편집을 반영한 뒤 캐럿·선택 기준점을 옮긴 자리로 되돌린다 */
+  restoreForSharedEdit(pos: DocumentPosition, anchor: DocumentPosition | null): void {
+    this.position = { ...pos };
+    this.anchor = anchor ? { ...anchor } : null;
+    this.atLineEnd = false;
+    this.updateRect();
+  }
+
   /** 현재 위치를 anchor로 설정 (선택 시작) */
   setAnchor(): void {
     if (!this.anchor) {
