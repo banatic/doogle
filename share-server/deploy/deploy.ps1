@@ -36,7 +36,9 @@ param(
   # sshd 컨테이너 자신도 다시 빌드·교체한다(분리된 도우미 컨테이너가 교체 — 접속이 끊겨도 끝까지 진행).
   [switch]$UpdateSshd,
   # 이 PC 에 도커 엔진이 돌고 있으면 올리기 전에 이미지가 빌드되는지 미리 확인한다.
-  [switch]$LocalBuildCheck
+  [switch]$LocalBuildCheck,
+  # -Bootstrap 에서 올리기·설정까지만 하고 sudo 첫 기동은 건너뛴다(나중에 직접 bootstrap.sh)
+  [switch]$NoStart
 )
 
 $ErrorActionPreference = 'Stop'
@@ -162,6 +164,10 @@ cp `$R/src/deploy/compose.yaml `$R/compose.yaml
       Invoke-SshStdin $ssh $HostAlias "cd $Remote && cat > .env.new && touch .env && grep -v '^PUBLIC_BASE_URL=' .env >> .env.new || true; mv .env.new .env" $envFile
     }
 
+    if ($NoStart) {
+      Write-Host "`n올리기 끝. 첫 기동: ssh -t nas sh $Remote/src/deploy/bootstrap.sh (sudo 비밀번호 직접 입력)" -ForegroundColor Green
+      return
+    }
     Step '첫 기동 — sudo 비밀번호는 아래에서 직접 입력'
     Invoke-Ssh $ssh $HostAlias "sh $Remote/src/deploy/bootstrap.sh" -Tty
     Write-Host "`n다음: README 의 nas-pq 별칭을 ~/.ssh/config 에 넣고, 위 지문과 맞는지 확인하며 'ssh nas-pq docker ps' 로 접속해 본다." -ForegroundColor Green

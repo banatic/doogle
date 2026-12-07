@@ -14,25 +14,32 @@ cd "$ROOT"
 [ -s sshd/authorized_keys ] || { echo "sshd/authorized_keys 가 비어 있다" >&2; exit 1; }
 [ -s .env ] || { echo ".env 가 없다(PUBLIC_BASE_URL)" >&2; exit 1; }
 
+# 폴더 주인(deploy) — root 로 실행해도(DSM 작업 스케줄러 등) 파일과 컨테이너는 root 가 아니다
+OWN_UID=$(stat -c %u "$ROOT"); OWN_GID=$(stat -c %g "$ROOT")
+[ "$OWN_UID" != 0 ] || { echo "$ROOT 주인이 root 다 — deploy 계정 폴더여야 한다" >&2; exit 1; }
+
 cp src/deploy/compose.yaml compose.yaml
 mkdir -p data sshd/hostkeys
 chmod 700 data
 chmod 644 sshd/authorized_keys
+if [ "$(id -u)" = 0 ]; then chown -R "$OWN_UID:$OWN_GID" compose.yaml data sshd .env; fi
 
 SOCK_GID=$(stat -c %g /var/run/docker.sock)
 if ! grep -q '^DOCKER_SOCK_GID=' .env; then
   echo "DOCKER_SOCK_GID=$SOCK_GID" >> .env
 fi
 if ! grep -q '^SHARE_UID=' .env; then
-  printf 'SHARE_UID=%s\nSHARE_GID=%s\n' "$(id -u)" "$(id -g)" >> .env
+  printf 'SHARE_UID=%s\nSHARE_GID=%s\n' "$OWN_UID" "$OWN_GID" >> .env
 fi
 
+SUDO=sudo
+[ "$(id -u)" = 0 ] && SUDO=
 echo
 echo "== 두글 공유 서버 첫 기동 =="
-echo "sudo 가 비밀번호를 물으면 DSM 의 $(id -un) 계정 비밀번호를 입력하세요."
+[ -n "$SUDO" ] && echo "sudo 가 비밀번호를 물으면 DSM 의 $(id -un) 계정 비밀번호를 입력하세요."
 echo
-sudo "$DOCKER" compose -f "$ROOT/compose.yaml" --project-directory "$ROOT" up -d --build
-sudo "$DOCKER" compose -f "$ROOT/compose.yaml" --project-directory "$ROOT" ps
+$SUDO "$DOCKER" compose -f "$ROOT/compose.yaml" --project-directory "$ROOT" up -d --build
+$SUDO "$DOCKER" compose -f "$ROOT/compose.yaml" --project-directory "$ROOT" ps
 
 # 호스트 키 지문 — 처음 nas-pq 로 접속할 때 이 값과 맞는지 확인한다.
 i=0

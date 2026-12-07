@@ -37,6 +37,9 @@ interface ActiveShare {
   listeners: Set<(s: ShareSessionStatus) => void>;
 }
 
+/** 두글 공유 서버 — 사용자가 주소를 적지 않는다 */
+export const DEFAULT_SHARE_SERVER = 'https://doogle.moominda.synology.me';
+/** 개발·E2E 에서만 쓰는 숨은 덮어쓰기(화면에는 없다) */
 const SERVER_KEY = 'doogle.share.serverUrl';
 const NAME_KEY = 'doogle.share.displayName';
 
@@ -52,14 +55,11 @@ function writeSetting(key: string, value: string): void {
   try { localStorage.setItem(key, value); } catch { /* 저장 불가 — 이번만 쓴다 */ }
 }
 
-/** 공유 서버에서 받아 온 웹 편집기라면 그 서버가 기본값 */
-function defaultServerUrl(): string {
-  const saved = readSetting(SERVER_KEY);
-  if (saved) return saved;
-  if (/^https?:$/.test(location.protocol) && !/^(localhost|127\.0\.0\.1|tauri\.localhost)$/.test(location.hostname)) {
-    return location.origin;
-  }
-  return '';
+/** 공유를 만들 서버 — 늘 두글 공유 서버(개발·E2E 의 숨은 덮어쓰기만 예외) */
+function shareServerUrl(): string {
+  const saved = readSetting(SERVER_KEY).trim().replace(/\/+$/, '');
+  if (/^https?:\/\/[^/]+$/.test(saved)) return saved;
+  return DEFAULT_SHARE_SERVER;
 }
 
 function defaultName(): string { return readSetting(NAME_KEY) || '이름 없음'; }
@@ -124,7 +124,6 @@ export async function joinShare(link: string): Promise<boolean> {
   const doc = await host.openBytes(snap.bytes, snap.fileName);
   if (!doc) { client.close(); return false; }
   startSession(doc, client, { headSeq: snap.seq, format: snap.format, links: null });
-  if (!readSetting(SERVER_KEY)) writeSetting(SERVER_KEY, parsed.baseUrl);
   return true;
 }
 
@@ -185,7 +184,6 @@ const CONNECTION_TEXT: Record<ShareSessionStatus['connection'], string> = {
 class ShareDialog extends ModalDialog {
   private readonly doc: ShareDocumentHandle;
   private body!: HTMLElement;
-  private serverInput: HTMLInputElement | null = null;
   private nameInput: HTMLInputElement | null = null;
   private busy = false;
   private unlisten: (() => void) | null = null;
@@ -209,12 +207,10 @@ class ShareDialog extends ModalDialog {
     const confirmBtn = this.dialog?.querySelector('.dialog-btn-primary') as HTMLButtonElement | null;
     if (!entry) {
       if (confirmBtn) confirmBtn.textContent = '공유 시작';
-      this.serverInput = el('input', { type: 'url', value: defaultServerUrl(), placeholder: 'https://내-나스-주소' });
       this.nameInput = el('input', { type: 'text', value: readSetting(NAME_KEY), placeholder: '다른 사람에게 보일 이름' });
-      for (const i of [this.serverInput, this.nameInput]) i.style.cssText = 'width:100%;padding:4px 6px';
+      for (const i of [this.nameInput]) i.style.cssText = 'width:100%;padding:4px 6px';
       this.body.append(
         el('p', { textContent: '이 문서를 공유 서버에 올리고 링크를 만듭니다. 링크가 있는 사람은 누구나 웹 브라우저나 두글에서 함께 고칠 수 있습니다.' }),
-        el('label', { textContent: '공유 서버' }), this.serverInput,
         el('label', { textContent: '내 이름' }), this.nameInput,
       );
       this.body.style.cssText = 'display:grid;gap:6px';
@@ -266,13 +262,8 @@ class ShareDialog extends ModalDialog {
   protected onConfirm(): boolean | void {
     if (active.get(this.doc.key)) return true;
     if (this.busy) return false;
-    const server = (this.serverInput?.value ?? '').trim().replace(/\/+$/, '');
-    if (!/^https?:\/\/[^/]+/.test(server)) {
-      showToast({ message: '공유 서버 주소를 https://… 로 적어 주세요.', durationMs: 3000 });
-      return false;
-    }
+    const server = shareServerUrl();
     const name = (this.nameInput?.value ?? '').trim();
-    writeSetting(SERVER_KEY, server);
     if (name) writeSetting(NAME_KEY, name);
     this.busy = true;
     void beginShare(this.doc, server).then(
