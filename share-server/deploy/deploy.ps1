@@ -96,10 +96,13 @@ if (-not $SkipWebBuild) {
     throw 'pkg/rhwp_bg.wasm 이 없다 — 먼저 저장소 루트에서 .\scripts\wasm-pack-locked.cmd --target web --out-dir pkg'
   }
   Push-Location $StudioDir
+  # 서비스 워커를 넣지 않는다(이미 깔린 것은 지운다) — 공유 링크(/s/<id>)를 sw 가 index.html(rhwp 화면)로
+  # 바꿔 내주고, 링크를 처음 여는 사람에게 34MB 를 미리 받게 해서다. 데스크탑 빌드와 같은 스위치.
+  $env:DOOGLE_DESKTOP = '1'
   try {
     npm run build
     if ($LASTEXITCODE -ne 0) { throw 'rhwp-studio 빌드 실패' }
-  } finally { Pop-Location }
+  } finally { Pop-Location; Remove-Item Env:DOOGLE_DESKTOP -ErrorAction SilentlyContinue }
 }
 if (-not (Test-Path (Join-Path $dist 'index.html'))) { throw "$dist/index.html 이 없다 — -SkipWebBuild 를 빼고 다시" }
 
@@ -184,7 +187,7 @@ cp `$R/src/deploy/compose.yaml `$R/compose.yaml
       "-v /var/run/docker.sock:/var/run/docker.sock -v ${Remote}:${Remote} -w $Remote " +
       "--entrypoint docker doogle-deploy-sshd:latest compose -f $Remote/compose.yaml --project-directory $Remote up -d --no-deps sshd")
   }
-  Invoke-Ssh $ssh $HostAlias 'wget -qO- http://127.0.0.1:8787/api/health 2>/dev/null || curl -fsS http://127.0.0.1:8787/api/health'
+  Invoke-Ssh $ssh $HostAlias 'i=0; until wget -qO- http://127.0.0.1:8787/api/health 2>/dev/null; do i=$((i+1)); [ $i -ge 30 ] && exit 1; sleep 1; done'
   Write-Host "`n배포 완료" -ForegroundColor Green
 }
 finally {

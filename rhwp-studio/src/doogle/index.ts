@@ -283,9 +283,11 @@ export async function initDoogle(host: PluginHost): Promise<PluginSurface> {
   const onPageHide = (event: PageTransitionEvent) => { if (!event.persisted) hub.stop(); };
   window.addEventListener('pagehide', onPageHide);
   offs.push(() => window.removeEventListener('pagehide', onPageHide));
-  // 첫 실행에만 자동으로 열고, 이후에는 마지막 열림 상태를 따른다
+  // 첫 실행에만 자동으로 열고, 이후에는 마지막 열림 상태를 따른다.
+  // AI 를 쓸 수 없는 곳(공유 링크로 연 웹 편집기 등 — 데스크탑도 아니고 ?hubPort 도 없음)에서는 저절로 열지 않는다.
+  const aiReachable = Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) || endpointFromUrl() !== null;
   const remembered = storeGet(STORE_PANEL);
-  if (remembered === null || remembered === '1') host.ui.toggleSidePanel(DOOGLE_PANEL_ID, true);
+  if (aiReachable && (remembered === null || remembered === '1')) host.ui.toggleSidePanel(DOOGLE_PANEL_ID, true);
 
   activeDispose = () => {
     for (const off of offs) off();

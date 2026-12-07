@@ -1,5 +1,5 @@
 // 웹 편집기(rhwp-studio 빌드 결과) 정적 제공 + 보안 헤더.
-// /s/<shareId> 같은 앱 경로는 index.html 로 돌려준다(SPA). 토큰은 # 뒤에 있어 서버에 오지 않는다.
+// /s/<shareId> 같은 앱 경로는 두글 화면(doogle.html, 없으면 index.html)으로 돌려준다(SPA). 토큰은 # 뒤에 있어 서버에 오지 않는다.
 
 import { createReadStream, promises as fsp } from 'node:fs';
 import * as path from 'node:path';
@@ -86,6 +86,17 @@ export class StaticSite {
     this.csp = buildCsp(cfg);
   }
 
+  private entry: string | null = null;
+
+  /** 앱 화면 HTML — 두글 셸(doogle.html)이 있으면 그것, 없으면 rhwp 기본(index.html) */
+  private async appEntry(): Promise<string> {
+    if (this.entry === null) {
+      const st = await fsp.stat(path.join(this.root, 'doogle.html')).catch(() => null);
+      this.entry = st?.isFile() ? 'doogle.html' : 'index.html';
+    }
+    return this.entry;
+  }
+
   async handle(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.writeHead(405, { Allow: 'GET, HEAD' }).end();
@@ -108,7 +119,8 @@ export class StaticSite {
       return;
     }
     rel = path.posix.normalize(rel);
-    if (rel.endsWith('/')) rel += 'index.html';
+    if (rel === '/') rel = '/' + (await this.appEntry());
+    else if (rel.endsWith('/')) rel += 'index.html';
     let file = path.join(this.root, rel);
     if (!file.startsWith(this.root + path.sep)) {
       res.writeHead(404).end();
@@ -120,10 +132,10 @@ export class StaticSite {
       st = await fsp.stat(file).catch(() => null);
     }
     if (!st || !st.isFile()) {
-      // 확장자 없는 경로(/s/<id> 등)는 앱 화면 — index.html.
+      // 확장자 없는 경로(/s/<id> 등)는 앱 화면 — 두글.
       const last = rel.split('/').pop() || '';
       if (rel.startsWith('/s/') || !last.includes('.')) {
-        file = path.join(this.root, 'index.html');
+        file = path.join(this.root, await this.appEntry());
         st = await fsp.stat(file).catch(() => null);
       }
       if (!st || !st.isFile()) {
