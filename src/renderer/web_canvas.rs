@@ -1082,7 +1082,7 @@ impl WebCanvasRenderer {
             let _ = self.ctx.rotate(run.rotation * std::f64::consts::PI / 180.0);
             self.ctx.set_text_align("center");
             self.ctx.set_text_baseline("middle");
-            let _ = self.ctx.fill_text(run.display_or_text(), 0.0, 0.0);
+            fill_text_unhinted(&self.ctx, run.display_or_text(), 0.0, 0.0);
             self.ctx.restore();
         } else {
             self.draw_text_positioned(
@@ -1125,10 +1125,10 @@ impl WebCanvasRenderer {
                             bbox.x + bbox.width
                         };
                         let mid_x = (cx + next_x) / 2.0 - mark_font_size * 0.25;
-                        let _ = self.ctx.fill_text("\u{2228}", mid_x, bbox.y + run.baseline);
+                        fill_text_unhinted(&self.ctx, "\u{2228}", mid_x, bbox.y + run.baseline);
                     } else if c == '\t' {
                         let cx = bbox.x + origin(i);
-                        let _ = self.ctx.fill_text("\u{2192}", cx, bbox.y + run.baseline);
+                        fill_text_unhinted(&self.ctx, "\u{2192}", cx, bbox.y + run.baseline);
                     }
                 }
             }
@@ -1149,7 +1149,7 @@ impl WebCanvasRenderer {
                     } else {
                         "\u{21B5}"
                     };
-                    let _ = self.ctx.fill_text(mark, mark_x, mark_y);
+                    fill_text_unhinted(&self.ctx, mark, mark_x, mark_y);
                     self.ctx.restore();
                 } else {
                     let mark_x = if run.text.is_empty() {
@@ -1163,7 +1163,7 @@ impl WebCanvasRenderer {
                     } else {
                         "\u{21B5}"
                     };
-                    let _ = self.ctx.fill_text(mark, mark_x, mark_y);
+                    fill_text_unhinted(&self.ctx, mark, mark_x, mark_y);
                 }
             }
         }
@@ -1439,7 +1439,7 @@ impl WebCanvasRenderer {
                     "[외부: {}]",
                     crate::model::image::external_picture_basename(path)
                 );
-                let _ = self.ctx.fill_text(&label, cx, cy);
+                fill_text_unhinted(&self.ctx, &label, cx, cy);
                 self.ctx.set_text_align("start");
             }
         }
@@ -1580,7 +1580,7 @@ impl WebCanvasRenderer {
         self.ctx.set_font(&font);
         self.ctx.set_fill_style_str(&color_to_css(marker.color));
         let y = bbox.y + marker.baseline;
-        let _ = self.ctx.fill_text(&marker.text, bbox.x, y);
+        fill_text_unhinted(&self.ctx, &marker.text, bbox.x, y);
     }
 
     fn render_raw_svg(&mut self, bbox: &BoundingBox, raw: &RawSvgNode) {
@@ -1663,7 +1663,8 @@ impl WebCanvasRenderer {
         self.ctx.set_fill_style_str(&color_to_css(ph.stroke_color));
         self.ctx.set_text_align("center");
         self.ctx.set_text_baseline("middle");
-        let _ = self.ctx.fill_text(
+        fill_text_unhinted(
+            &self.ctx,
             &ph.label,
             bbox.x + bbox.width / 2.0,
             bbox.y + bbox.height / 2.0,
@@ -2602,7 +2603,7 @@ impl WebCanvasRenderer {
             self.ctx.set_fill_style_str(&label.color);
             self.ctx.set_text_align("left");
             self.ctx.set_text_baseline("alphabetic");
-            let _ = self.ctx.fill_text(&label.text, label.x, label.baseline);
+            fill_text_unhinted(&self.ctx, &label.text, label.x, label.baseline);
         }
         self.ctx.restore();
     }
@@ -2924,7 +2925,7 @@ impl Renderer for WebCanvasRenderer {
                                 font_size,
                             );
                         } else {
-                            let _ = self.ctx.fill_text(cluster_str, char_x, y);
+                            fill_text_unhinted(&self.ctx, cluster_str, char_x, y);
                         }
                         self.ctx.restore();
                         self.ctx.set_font(font); // 원래 폰트 복원
@@ -3121,9 +3122,12 @@ impl Renderer for WebCanvasRenderer {
                     0.0,
                     0.0,
                 );
-                let _ = self
-                    .ctx
-                    .fill_text(&geometry.browser_text, geometry.browser_offset, 0.0);
+                fill_text_unhinted(
+                    &self.ctx,
+                    &geometry.browser_text,
+                    geometry.browser_offset,
+                    0.0,
+                );
                 self.ctx.restore();
             }
             self.ctx.restore();
@@ -3601,7 +3605,7 @@ impl WebCanvasRenderer {
             let opacity = ctx.global_alpha();
             if explicit.paint.fill {
                 ctx.set_global_alpha(opacity * f64::from(explicit.paint.fill_alpha) / 255.0);
-                let _ = ctx.fill_text(text, x, y);
+                fill_text_unhinted(ctx, text, x, y);
             }
             ctx.set_global_alpha(opacity * f64::from(explicit.paint.stroke_alpha) / 255.0);
             ctx.set_stroke_style_str(&color_to_css(explicit.paint.stroke_color));
@@ -3620,16 +3624,16 @@ impl WebCanvasRenderer {
                 _ => "miter",
             });
             ctx.set_miter_limit(f64::from(explicit.paint.miter_limit_milli) / 1000.0);
-            let _ = ctx.stroke_text(text, x, y);
+            stroke_text_unhinted(ctx, text, x, y);
             ctx.restore();
             return;
         }
-        let _ = ctx.fill_text(text, x, y);
+        fill_text_unhinted(ctx, text, x, y);
         if let Some(width) = super::faux_bold_stroke_width(style, font_size) {
             ctx.save();
             ctx.set_stroke_style_str(&color_to_css(style.color));
             ctx.set_line_width(width);
-            let _ = ctx.stroke_text(text, x, y);
+            stroke_text_unhinted(ctx, text, x, y);
             ctx.restore();
         }
     }
@@ -3737,15 +3741,15 @@ impl WebCanvasRenderer {
                     ctx.translate(char_x, char_y).unwrap_or(());
                     ctx.scale(ratio, 1.0).unwrap_or(());
                     self.apply_synthetic_italic(synthetic_italic);
-                    let _ = ctx.fill_text(glyph_text, 0.0, 0.0);
+                    fill_text_unhinted(ctx, glyph_text, 0.0, 0.0);
                     if paint_stroke {
-                        let _ = ctx.stroke_text(glyph_text, 0.0, 0.0);
+                        stroke_text_unhinted(ctx, glyph_text, 0.0, 0.0);
                     }
                     ctx.restore();
                 } else {
-                    let _ = ctx.fill_text(glyph_text, char_x, char_y);
+                    fill_text_unhinted(ctx, glyph_text, char_x, char_y);
                     if paint_stroke {
-                        let _ = ctx.stroke_text(glyph_text, char_x, char_y);
+                        stroke_text_unhinted(ctx, glyph_text, char_x, char_y);
                     }
                 }
             }
@@ -3864,7 +3868,7 @@ impl WebCanvasRenderer {
             self.ctx.set_font(&format!("{font_size}px {family}"));
             self.ctx.set_text_align("left");
             self.ctx.set_text_baseline("alphabetic");
-            let _ = self.ctx.fill_text(&inner_text, 0.0, 0.0);
+            fill_text_unhinted(&self.ctx, &inner_text, 0.0, 0.0);
             self.ctx.restore();
             return;
         }
@@ -3891,9 +3895,12 @@ impl WebCanvasRenderer {
         ));
         self.ctx.set_text_align("center");
         self.ctx.set_text_baseline("alphabetic");
-        let _ = self
-            .ctx
-            .fill_text(&inner_text, x + box_size / 2.0, box_y + box_size * 0.72);
+        fill_text_unhinted(
+            &self.ctx,
+            &inner_text,
+            x + box_size / 2.0,
+            box_y + box_size * 0.72,
+        );
         self.ctx.restore();
     }
 
@@ -4014,7 +4021,7 @@ impl WebCanvasRenderer {
 
             for ch in chars.iter() {
                 let display_str = char_overlap_display_text(*ch, is_circle || is_rect);
-                let _ = self.ctx.fill_text(&display_str, cx, cy);
+                fill_text_unhinted(&self.ctx, &display_str, cx, cy);
             }
 
             self.ctx.restore();
@@ -4062,7 +4069,7 @@ impl WebCanvasRenderer {
             self.ctx.set_fill_style_str(&text_color);
             self.ctx.set_text_align("center");
             self.ctx.set_text_baseline("middle");
-            let _ = self.ctx.fill_text(&display_str, cx, cy);
+            fill_text_unhinted(&self.ctx, &display_str, cx, cy);
         }
 
         self.ctx.restore();
@@ -4169,10 +4176,10 @@ impl WebCanvasRenderer {
             self.ctx.save();
             let _ = self.ctx.translate(cx, text_y);
             let _ = self.ctx.scale(scale_x, 1.0);
-            let _ = self.ctx.fill_text(number_str, 0.0, 0.0);
+            fill_text_unhinted(&self.ctx, number_str, 0.0, 0.0);
             self.ctx.restore();
         } else {
-            let _ = self.ctx.fill_text(number_str, cx, text_y);
+            fill_text_unhinted(&self.ctx, number_str, cx, text_y);
         }
 
         self.ctx.restore();
@@ -4565,6 +4572,29 @@ fn draw_arrow_heads(
 ///
 /// HWP의 COLORREF는 BGR 순서 (0x00BBGGRR)이므로
 /// CSS RGB 형식으로 변환한다.
+/// Windows 의 브라우저(DirectWrite)는 축에 맞춘 변환에서 글꼴의 gasp 표와 내장 비트맵을 따른다.
+/// 그래서 바탕·굴림·돋움·궁서는 기기 11~25px 에서 앤티앨리어싱 없는 비트맵(획이 끊겨 보임)으로,
+/// 26px 부터는 부드러운 윤곽선으로 그려지고, 맑은 고딕은 23px 에서 굵기가 갑자기 바뀐다.
+/// 글자마다 아주 작은 회전을 주면 늘 같은 윤곽선 앤티앨리어싱으로 그린다.
+/// 0.0005rad 는 글자 하나에서 0.01px 남짓이라 보이지 않고, Skia 가 축 정렬로 보는 문턱(약 0.0003)보다 크다.
+const UNHINTED_GLYPH_ROTATION: f64 = 0.0005;
+
+fn fill_text_unhinted(ctx: &CanvasRenderingContext2d, text: &str, x: f64, y: f64) {
+    ctx.save();
+    let _ = ctx.translate(x, y);
+    let _ = ctx.rotate(UNHINTED_GLYPH_ROTATION);
+    let _ = ctx.fill_text(text, 0.0, 0.0);
+    ctx.restore();
+}
+
+fn stroke_text_unhinted(ctx: &CanvasRenderingContext2d, text: &str, x: f64, y: f64) {
+    ctx.save();
+    let _ = ctx.translate(x, y);
+    let _ = ctx.rotate(UNHINTED_GLYPH_ROTATION);
+    let _ = ctx.stroke_text(text, 0.0, 0.0);
+    ctx.restore();
+}
+
 fn color_to_css(color: u32) -> String {
     let b = (color >> 16) & 0xFF;
     let g = (color >> 8) & 0xFF;
